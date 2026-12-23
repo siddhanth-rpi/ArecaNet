@@ -2,29 +2,66 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
-    // POST /api/report — ESP sends sensor data here
+    // POST /api/report — ESP8266 sends sensor data here
     if (url.pathname === "/api/report" && request.method === "POST") {
       try {
-        const data = await request.json();
-        // For now just echo it back; later we'll store in D1
-        return json({ ok: true, received: data, ts: Date.now() });
+        const d = await request.json();
+        const ts = Date.now();
+
+        await env.DB.prepare(
+          `INSERT INTO readings (s1, s2, s3, ldr, rain, temp, hum, ts)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+          .bind(
+            Number(d.s1) || 0,
+            Number(d.s2) || 0,
+            Number(d.s3) || 0,
+            Number(d.ldr) || 0,
+            Number(d.rain) || 0,
+            Number(d.temp) || 0,
+            Number(d.hum) || 0,
+            ts
+          )
+          .run();
+
+        return json({ ok: true, ts });
       } catch (e) {
-        return json({ ok: false, error: "invalid json" }, 400);
+        return json({ ok: false, error: e.message }, 400);
       }
     }
 
-    // GET /api/latest — dashboard polls this
+    // GET /api/latest — latest single reading for dashboard cards
     if (url.pathname === "/api/latest" && request.method === "GET") {
-      // Stub: returns zeros until we wire D1
-      return json({
-        s1: 0, s2: 0, s3: 0,
-        ldr: 0, rain: 0,
-        temp: 0, hum: 0,
-        ts: 0,
-      });
+      try {
+        const row = await env.DB.prepare(
+          `SELECT s1, s2, s3, ldr, rain, temp, hum, ts
+           FROM readings ORDER BY id DESC LIMIT 1`
+        ).first();
+
+        return json(
+          row || { s1: 0, s2: 0, s3: 0, ldr: 0, rain: 0, temp: 0, hum: 0, ts: 0 }
+        );
+      } catch (e) {
+        return json({ ok: false, error: e.message }, 500);
+      }
     }
 
-    // Everything else → dashboard HTML
+    // GET /api/history — last 30 readings for sparkline/chart
+    if (url.pathname === "/api/history" && request.method === "GET") {
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT s1, s2, s3, ldr, rain, temp, hum, ts
+           FROM readings ORDER BY id DESC LIMIT 30`
+        ).all();
+
+        // reverse so oldest is first (left-to-right on chart)
+        return json((results || []).reverse());
+      } catch (e) {
+        return json({ ok: false, error: e.message }, 500);
+      }
+    }
+
+    // Dashboard UI
     if (url.pathname === "/" || url.pathname === "/dashboard") {
       return new Response(DASHBOARD_HTML, {
         headers: { "Content-Type": "text/html; charset=utf-8" },
@@ -50,7 +87,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 <title>ArecaNet — Irrigation Dashboard</title>
 <style>
   :root {
-    --bg: #0f172a;
+    --bg: #0b1120;
     --card: #1e293b;
     --card-2: #273449;
     --text: #e2e8f0;
@@ -67,6 +104,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     background: var(--bg);
     color: var(--text);
     padding: 24px;
+    max-width: 1400px;
+    margin: 0 auto;
   }
   header {
     display: flex;
@@ -77,9 +116,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     gap: 12px;
   }
   h1 {
-    font-size: 22px;
+    font-size: 24px;
     margin: 0;
-    font-weight: 600;
+    font-weight: 700;
+    letter-spacing: -0.02em;
   }
   h1 span { color: var(--accent); }
   .status {
@@ -88,9 +128,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     gap: 8px;
     font-size: 13px;
     color: var(--muted);
+    background: var(--card);
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--card-2);
   }
   .dot {
-    width: 9px; height: 9px; border-radius: 50%;
+    width: 8px; height: 8px; border-radius: 50%;
     background: var(--muted);
   }
   .dot.live { background: var(--good); box-shadow: 0 0 8px var(--good); }
@@ -99,7 +143,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
     gap: 16px;
     margin-bottom: 24px;
   }
@@ -110,26 +154,28 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     border: 1px solid var(--card-2);
   }
   .card .label {
-    font-size: 12px;
+    font-size: 11px;
     color: var(--muted);
     text-transform: uppercase;
-    letter-spacing: 0.05em;
+    letter-spacing: 0.06em;
     margin-bottom: 6px;
   }
   .card .value {
     font-size: 28px;
-    font-weight: 600;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
   }
   .card .unit {
     font-size: 13px;
     color: var(--muted);
     margin-left: 4px;
+    font-weight: 400;
   }
   .bar {
-    height: 6px;
+    height: 5px;
     background: var(--card-2);
     border-radius: 3px;
-    margin-top: 10px;
+    margin-top: 12px;
     overflow: hidden;
   }
   .bar > div {
@@ -137,6 +183,46 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     background: var(--accent);
     width: 0%;
     transition: width 0.4s ease;
+  }
+
+  .panel {
+    background: var(--card);
+    border-radius: 12px;
+    padding: 18px;
+    border: 1px solid var(--card-2);
+    margin-bottom: 24px;
+  }
+  .panel-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 12px;
+  }
+  .panel-title {
+    font-size: 13px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .legend {
+    display: flex;
+    gap: 14px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .legend span {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .swatch {
+    width: 10px; height: 10px; border-radius: 2px;
+  }
+  canvas {
+    width: 100%;
+    height: 180px;
+    display: block;
   }
 
   .control {
@@ -152,16 +238,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   }
   button {
     background: var(--accent);
-    color: #0f172a;
+    color: #0b1120;
     border: none;
-    padding: 10px 20px;
+    padding: 10px 22px;
     border-radius: 8px;
     font-weight: 600;
     cursor: pointer;
     font-size: 14px;
+    transition: transform 0.1s ease, opacity 0.2s ease;
   }
   button:active { transform: scale(0.97); }
-  button.off { background: var(--bad); }
+  button.off { background: var(--bad); color: #fff; }
 </style>
 </head>
 <body>
@@ -209,6 +296,18 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="panel">
+    <div class="panel-header">
+      <div class="panel-title">Soil Moisture History (last 30 readings)</div>
+      <div class="legend">
+        <span><div class="swatch" style="background:#22d3ee"></div>15cm</span>
+        <span><div class="swatch" style="background:#34d399"></div>30cm</span>
+        <span><div class="swatch" style="background:#fbbf24"></div>45cm</span>
+      </div>
+    </div>
+    <canvas id="chart" width="1200" height="180"></canvas>
+  </div>
+
   <div class="control">
     <div>
       <div style="font-weight:600;margin-bottom:4px;">Pump</div>
@@ -225,10 +324,68 @@ function setBar(id, pct) {
   $(id).style.width = Math.max(0, Math.min(100, pct)) + "%";
 }
 
+function drawChart(rows) {
+  const canvas = $("chart");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+
+  if (!rows || rows.length < 2) {
+    ctx.fillStyle = "#64748b";
+    ctx.font = "13px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("Not enough data yet — waiting for readings…", W / 2, H / 2);
+    return;
+  }
+
+  const padL = 36, padR = 12, padT = 12, padB = 20;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  // grid lines
+  ctx.strokeStyle = "#273449";
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + (plotH / 4) * i;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(W - padR, y);
+    ctx.stroke();
+    ctx.fillStyle = "#64748b";
+    ctx.font = "10px sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText(String(1023 - Math.round((1023 / 4) * i)), padL - 6, y + 3);
+  }
+
+  const series = [
+    { key: "s1", color: "#22d3ee" },
+    { key: "s2", color: "#34d399" },
+    { key: "s3", color: "#fbbf24" },
+  ];
+
+  series.forEach(s => {
+    ctx.beginPath();
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 2;
+    rows.forEach((r, i) => {
+      const x = padL + (plotW / (rows.length - 1)) * i;
+      const y = padT + plotH - (Number(r[s.key]) / 1023) * plotH;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  });
+}
+
 async function poll() {
   try {
-    const res = await fetch("/api/latest");
-    const d = await res.json();
+    const [latestRes, histRes] = await Promise.all([
+      fetch("/api/latest"),
+      fetch("/api/history"),
+    ]);
+    const d = await latestRes.json();
+    const hist = await histRes.json();
+
     $("s1").textContent = d.s1;
     $("s2").textContent = d.s2;
     $("s3").textContent = d.s3;
@@ -243,13 +400,15 @@ async function poll() {
     setBar("ldrbar", d.ldr / 1023 * 100);
     setBar("rainbar", d.rain / 1023 * 100);
 
-    const age = (Date.now() - d.ts) / 1000;
+    const age = d.ts ? (Date.now() - d.ts) / 1000 : 9999;
     const dot = $("dot");
     dot.className = "dot " + (age < 30 ? "live" : age < 120 ? "stale" : "dead");
     $("statusText").textContent =
       age < 30 ? "live" :
       age < 120 ? "stale (" + Math.floor(age) + "s)" :
       "no data";
+
+    drawChart(hist);
   } catch (e) {
     $("statusText").textContent = "fetch error";
   }
