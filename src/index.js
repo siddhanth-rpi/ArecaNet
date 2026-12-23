@@ -4,6 +4,9 @@ export default {
 
     // POST /api/report — ESP8266 sends sensor data here
     if (url.pathname === "/api/report" && request.method === "POST") {
+      if (!env.DB) {
+        return json({ ok: false, error: "D1 binding 'DB' is not configured" }, 500);
+      }
       try {
         const d = await request.json();
         const ts = Date.now();
@@ -32,6 +35,9 @@ export default {
 
     // GET /api/latest — latest single reading for dashboard cards
     if (url.pathname === "/api/latest" && request.method === "GET") {
+      if (!env.DB) {
+        return json({ ok: false, error: "D1 binding 'DB' is not configured" }, 500);
+      }
       try {
         const row = await env.DB.prepare(
           `SELECT s1, s2, s3, ldr, rain, temp, hum, ts
@@ -46,15 +52,17 @@ export default {
       }
     }
 
-    // GET /api/history — last 30 readings for sparkline/chart
+    // GET /api/history — last 30 readings for the line chart
     if (url.pathname === "/api/history" && request.method === "GET") {
+      if (!env.DB) {
+        return json({ ok: false, error: "D1 binding 'DB' is not configured" }, 500);
+      }
       try {
         const { results } = await env.DB.prepare(
           `SELECT s1, s2, s3, ldr, rain, temp, hum, ts
            FROM readings ORDER BY id DESC LIMIT 30`
         ).all();
 
-        // reverse so oldest is first (left-to-right on chart)
         return json((results || []).reverse());
       } catch (e) {
         return json({ ok: false, error: e.message }, 500);
@@ -75,7 +83,10 @@ export default {
 function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
   });
 }
 
@@ -319,6 +330,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 <script>
 const $ = id => document.getElementById(id);
 let pumpOn = false;
+let lastTs = 0;
+let polling = false;
 
 function setBar(id, pct) {
   $(id).style.width = Math.max(0, Math.min(100, pct)) + "%";
@@ -342,7 +355,6 @@ function drawChart(rows) {
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
-  // grid lines
   ctx.strokeStyle = "#273449";
   ctx.lineWidth = 1;
   for (let i = 0; i <= 4; i++) {
@@ -378,39 +390,46 @@ function drawChart(rows) {
 }
 
 async function poll() {
+  if (polling) return;
+  polling = true;
   try {
-    const [latestRes, histRes] = await Promise.all([
-      fetch("/api/latest"),
-      fetch("/api/history"),
-    ]);
-    const d = await latestRes.json();
-    const hist = await histRes.json();
+    const r = await fetch("/api/latest");
+    const d = await r.json();
 
-    $("s1").textContent = d.s1;
-    $("s2").textContent = d.s2;
-    $("s3").textContent = d.s3;
-    $("ldr").textContent = d.ldr;
-    $("rain").textContent = d.rain;
-    $("temp").textContent = d.temp;
-    $("hum").textContent = d.hum;
+    // Only update DOM and fetch history when a new reading arrives
+    if (d.ts && d.ts !== lastTs) {
+      lastTs = d.ts;
 
-    setBar("s1bar", d.s1 / 1023 * 100);
-    setBar("s2bar", d.s2 / 1023 * 100);
-    setBar("s3bar", d.s3 / 1023 * 100);
-    setBar("ldrbar", d.ldr / 1023 * 100);
-    setBar("rainbar", d.rain / 1023 * 100);
+      $("s1").textContent = d.s1;
+      $("s2").textContent = d.s2;
+      $("s3").textContent = d.s3;
+      $("ldr").textContent = d.ldr;
+      $("rain").textContent = d.rain;
+      $("temp").textContent = d.temp;
+      $("hum").textContent = d.hum;
+
+      setBar("s1bar", d.s1 / 1023 * 100);
+      setBar("s2bar", d.s2 / 1023 * 100);
+      setBar("s3bar", d.s3 / 1023 * 100);
+      setBar("ldrbar", d.ldr / 1023 * 100);
+      setBar("rainbar", d.rain / 1023 * 100);
+
+      const histRes = await fetch("/api/history");
+      const hist = await histRes.json();
+      drawChart(hist);
+    }
 
     const age = d.ts ? (Date.now() - d.ts) / 1000 : 9999;
     const dot = $("dot");
-    dot.className = "dot " + (age < 30 ? "live" : age < 120 ? "stale" : "dead");
+    dot.className = "dot " + (age < 10 ? "live" : age < 60 ? "stale" : "dead");
     $("statusText").textContent =
-      age < 30 ? "live" :
-      age < 120 ? "stale (" + Math.floor(age) + "s)" :
+      age < 10 ? "live" :
+      age < 60 ? "stale (" + Math.floor(age) + "s)" :
       "no data";
-
-    drawChart(hist);
   } catch (e) {
     $("statusText").textContent = "fetch error";
+  } finally {
+    polling = false;
   }
 }
 
@@ -421,7 +440,7 @@ $("pumpBtn").addEventListener("click", () => {
 });
 
 poll();
-setInterval(poll, 2000);
+setInterval(poll, 1000);
 </script>
 </body>
 </html>`;
