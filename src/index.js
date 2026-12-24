@@ -1,5 +1,5 @@
 // ============================================================
-// ArecaNet / GasGuard Worker
+// ArecaNet / GasGuard Worker — per-user demo, new-user signup
 // ============================================================
 
 export default {
@@ -8,7 +8,6 @@ export default {
     const path = url.pathname;
     const method = request.method;
 
-    // ---------- CORS for app/dashboard ----------
     if (method === "OPTIONS") {
       return new Response(null, {
         status: 204,
@@ -20,53 +19,59 @@ export default {
       });
     }
 
-    // ---------- PUBLIC: ping ----------
     if (path === "/api/ping" && method === "GET") {
       return json({ ok: true, ts: Date.now() });
     }
 
-    // ---------- ADMIN BOOTSTRAP (run once) ----------
+    // ---------- ADMIN BOOTSTRAP ----------
     if (path === "/api/admin/setup" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
         const { username, password } = await request.json();
         if (!username || !password) return json({ ok: false, error: "missing fields" }, 400);
-
         const existing = await env.DB.prepare(
           `SELECT id FROM users WHERE username = ?`
         ).bind(username).first();
         if (existing) return json({ ok: false, error: "user already exists" }, 409);
-
         const hash = await hashPassword(password);
         await env.DB.prepare(
           `INSERT INTO users (username, password_hash, is_admin, created_at)
            VALUES (?, ?, 1, ?)`
         ).bind(username, hash, Date.now()).run();
-
         return json({ ok: true, username, is_admin: 1 });
       } catch (e) {
         return json({ ok: false, error: e.message }, 400);
       }
     }
 
-    // ---------- AUTH: login ----------
-    if (path === "/api/auth/login" && method === "POST") {
+    // ---------- SIGNUP ----------
+    if (path === "/api/auth/signup" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
         const { username, password } = await request.json();
-        if (!username || !password) return json({ ok: false, error: "missing" }, 400);
+        if (!username || !password) return json({ ok: false, error: "missing fields" }, 400);
+        if (username.length < 3) return json({ ok: false, error: "username too short" }, 400);
+        if (password.length < 6) return json({ ok: false, error: "password too short" }, 400);
 
-        const user = await env.DB.prepare(
-          `SELECT id, username, password_hash, is_admin FROM users WHERE username = ?`
+        const existing = await env.DB.prepare(
+          `SELECT id FROM users WHERE username = ?`
         ).bind(username).first();
-        if (!user) return json({ ok: false, error: "invalid credentials" }, 401);
+        if (existing) return json({ ok: false, error: "username taken" }, 409);
 
-        const okPw = await verifyPassword(password, user.password_hash);
-        if (!okPw) return json({ ok: false, error: "invalid credentials" }, 401);
+        const hash = await hashPassword(password);
+        await env.DB.prepare(
+          `INSERT INTO users (username, password_hash, is_admin, created_at)
+           VALUES (?, ?, 0, ?)`
+        ).bind(username, hash, Date.now()).run();
+
+        // auto-login
+        const user = await env.DB.prepare(
+          `SELECT id, username, is_admin FROM users WHERE username = ?`
+        ).bind(username).first();
 
         const token = randomHex(32);
         const now = Date.now();
-        const expires = now + 1000 * 60 * 60 * 24 * 30; // 30 days
+        const expires = now + 1000 * 60 * 60 * 24 * 30;
         await env.DB.prepare(
           `INSERT INTO sessions (token, user_id, created_at, expires_at)
            VALUES (?, ?, ?, ?)`
@@ -82,7 +87,38 @@ export default {
       }
     }
 
-    // ---------- AUTH: logout ----------
+    // ---------- LOGIN ----------
+    if (path === "/api/auth/login" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      try {
+        const { username, password } = await request.json();
+        if (!username || !password) return json({ ok: false, error: "missing" }, 400);
+        const user = await env.DB.prepare(
+          `SELECT id, username, password_hash, is_admin FROM users WHERE username = ?`
+        ).bind(username).first();
+        if (!user) return json({ ok: false, error: "invalid credentials" }, 401);
+        const okPw = await verifyPassword(password, user.password_hash);
+        if (!okPw) return json({ ok: false, error: "invalid credentials" }, 401);
+
+        const token = randomHex(32);
+        const now = Date.now();
+        const expires = now + 1000 * 60 * 60 * 24 * 30;
+        await env.DB.prepare(
+          `INSERT INTO sessions (token, user_id, created_at, expires_at)
+           VALUES (?, ?, ?, ?)`
+        ).bind(token, user.id, now, expires).run();
+
+        return json({
+          ok: true,
+          token,
+          user: { id: user.id, username: user.username, is_admin: !!user.is_admin },
+        });
+      } catch (e) {
+        return json({ ok: false, error: e.message }, 400);
+      }
+    }
+
+    // ---------- LOGOUT ----------
     if (path === "/api/auth/logout" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
@@ -96,25 +132,27 @@ export default {
       }
     }
 
-    // ---------- AUTH: me ----------
+    // ---------- ME ----------
     if (path === "/api/auth/me" && method === "GET") {
       const u = await currentUser(request, env);
       if (!u) return json({ ok: false, error: "unauthorized" }, 401);
-      return json({ ok: true, user: u });
+      return json({
+        ok: true,
+        user: { id: u.id, username: u.username, is_admin: !!u.is_admin },
+        demo_lpg: !!u.demo_lpg,
+      });
     }
 
-    // ---------- DEVICE: register (ESP calls) ----------
+    // ---------- DEVICE REGISTER ----------
     if (path === "/api/device/register" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
         const { device_id, project, ip } = await request.json();
         if (!device_id || !project) return json({ ok: false, error: "missing fields" }, 400);
-
         const now = Date.now();
         let row = await env.DB.prepare(
           `SELECT * FROM devices WHERE device_id = ?`
         ).bind(device_id).first();
-
         if (!row) {
           const code = generatePairCode();
           const token = randomHex(24);
@@ -122,20 +160,11 @@ export default {
             `INSERT INTO devices (device_id, project, pair_code, claimed, device_token, ip_address, last_seen, created_at)
              VALUES (?, ?, ?, 0, ?, ?, ?, ?)`
           ).bind(device_id, project, code, token, ip || "", now, now).run();
-
-          return json({
-            ok: true,
-            pair_code: code,
-            claimed: false,
-            device_token: token,
-          });
+          return json({ ok: true, pair_code: code, claimed: false, device_token: token });
         }
-
-        // existing device: update IP + last_seen
         await env.DB.prepare(
           `UPDATE devices SET ip_address = ?, last_seen = ? WHERE id = ?`
         ).bind(ip || row.ip_address, now, row.id).run();
-
         return json({
           ok: true,
           pair_code: row.pair_code,
@@ -147,7 +176,7 @@ export default {
       }
     }
 
-    // ---------- DEVICE: claim ----------
+    // ---------- DEVICE CLAIM ----------
     if (path === "/api/device/claim" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
@@ -155,43 +184,37 @@ export default {
       try {
         const { pair_code } = await request.json();
         if (!pair_code) return json({ ok: false, error: "missing pair_code" }, 400);
-
         const row = await env.DB.prepare(
           `SELECT id, claimed FROM devices WHERE pair_code = ?`
         ).bind(pair_code.toUpperCase()).first();
         if (!row) return json({ ok: false, error: "invalid pair code" }, 404);
         if (row.claimed) return json({ ok: false, error: "already claimed" }, 409);
-
         await env.DB.prepare(
           `UPDATE devices SET claimed = 1, owner_id = ?, last_seen = ? WHERE id = ?`
         ).bind(u.id, Date.now(), row.id).run();
-
         return json({ ok: true });
       } catch (e) {
         return json({ ok: false, error: e.message }, 400);
       }
     }
 
-    // ---------- DEVICES: list (admin sees all) ----------
+    // ---------- DEVICES LIST ----------
     if (path === "/api/devices" && method === "GET") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
       if (!u) return json({ ok: false, error: "unauthorized" }, 401);
-
       try {
         let rows;
         if (u.is_admin) {
           const r = await env.DB.prepare(
             `SELECT d.id, d.device_id, d.project, d.claimed, d.ip_address, d.last_seen, d.created_at, u.username AS owner
-             FROM devices d LEFT JOIN users u ON d.owner_id = u.id
-             ORDER BY d.id DESC`
+             FROM devices d LEFT JOIN users u ON d.owner_id = u.id ORDER BY d.id DESC`
           ).all();
           rows = r.results || [];
         } else {
           const r = await env.DB.prepare(
             `SELECT id, device_id, project, claimed, ip_address, last_seen, created_at
-             FROM devices WHERE owner_id = ?
-             ORDER BY id DESC`
+             FROM devices WHERE owner_id = ? ORDER BY id DESC`
           ).bind(u.id).all();
           rows = r.results || [];
         }
@@ -201,29 +224,29 @@ export default {
       }
     }
 
-    // ---------- DEMO toggle ----------
+    // ---------- PER-USER DEMO TOGGLE ----------
     if (path === "/api/demo" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
       if (!u) return json({ ok: false, error: "unauthorized" }, 401);
       try {
         const { on } = await request.json();
-        // In D1, demo is a stored flag; used by /api/latest when reading
-        await env.DB.prepare(
-          `INSERT INTO commands (project, gas_cut, updated_at)
-           VALUES ('lpg', 0, ?)
-           ON CONFLICT(project) DO UPDATE SET updated_at = updated_at`
-        ).bind(Date.now()).run();
-
-        // store demo flag via commands table's "pump" column on lpg project as sentinel
         const v = on ? 1 : 0;
-        await env.DB.prepare(
-          `INSERT INTO commands (project, pump, updated_at)
-           VALUES ('lpg', ?, ?)
-           ON CONFLICT(project) DO UPDATE SET pump = ?, updated_at = ?`
-        ).bind(v, Date.now(), v, Date.now()).run();
 
-        return json({ ok: true, demo: v });
+        // only allow demo if user owns at least one lpg device (or is admin)
+        if (!u.is_admin) {
+          const owned = await env.DB.prepare(
+            `SELECT COUNT(*) AS c FROM devices WHERE owner_id = ? AND project = 'lpg'`
+          ).bind(u.id).first();
+          if (!owned || owned.c === 0) {
+            return json({ ok: false, error: "no lpg device owned" }, 403);
+          }
+        }
+
+        await env.DB.prepare(
+          `UPDATE users SET demo_lpg = ? WHERE id = ?`
+        ).bind(v, u.id).run();
+        return json({ ok: true, demo_lpg: v });
       } catch (e) {
         return json({ ok: false, error: e.message }, 400);
       }
@@ -239,27 +262,23 @@ export default {
 
         if (project === "lpg") {
           const alarm = Number(d.alarm) || 0;
-
           await env.DB.prepare(
             `INSERT INTO lpg_readings
              (mq5, mq7, red_led, green_led, buzzer, fan, alarm, temp, hum, ts)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-            .bind(
-              Number(d.mq5) || 0,
-              Number(d.mq7) || 0,
-              Number(d.red_led) || 0,
-              Number(d.green_led) || 0,
-              Number(d.buzzer) || 0,
-              Number(d.fan) || 0,
-              alarm,
-              Number(d.temp) || 0,
-              Number(d.hum) || 0,
-              ts
-            )
-            .run();
+          ).bind(
+            Number(d.mq5) || 0,
+            Number(d.mq7) || 0,
+            Number(d.red_led) || 0,
+            Number(d.green_led) || 0,
+            Number(d.buzzer) || 0,
+            Number(d.fan) || 0,
+            alarm,
+            Number(d.temp) || 0,
+            Number(d.hum) || 0,
+            ts
+          ).run();
 
-          // Update last_seen + IP if device_id is present
           if (d.device_id) {
             await env.DB.prepare(
               `UPDATE devices SET last_seen = ?, ip_address = ? WHERE device_id = ?`
@@ -269,7 +288,6 @@ export default {
           const cmd = await env.DB.prepare(
             `SELECT gas_cut FROM commands WHERE project = 'lpg'`
           ).first();
-
           return json({
             ok: true,
             project: "lpg",
@@ -278,28 +296,24 @@ export default {
           });
         }
 
-        // Areca
         await env.DB.prepare(
           `INSERT INTO readings (s1, s2, s3, ldr, rain, temp, hum, ts, project)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-          .bind(
-            Number(d.s1) || 0,
-            Number(d.s2) || 0,
-            Number(d.s3) || 0,
-            Number(d.ldr) || 0,
-            Number(d.rain) || 0,
-            Number(d.temp) || 0,
-            Number(d.hum) || 0,
-            ts,
-            "areca"
-          )
-          .run();
+        ).bind(
+          Number(d.s1) || 0,
+          Number(d.s2) || 0,
+          Number(d.s3) || 0,
+          Number(d.ldr) || 0,
+          Number(d.rain) || 0,
+          Number(d.temp) || 0,
+          Number(d.hum) || 0,
+          ts,
+          "areca"
+        ).run();
 
         const cmd = await env.DB.prepare(
           `SELECT pump FROM commands WHERE project = 'areca'`
         ).first();
-
         return json({ ok: true, project: "areca", ts, pump: cmd ? cmd.pump : 0 });
       } catch (e) {
         return json({ ok: false, error: e.message }, 400);
@@ -313,14 +327,9 @@ export default {
 
       try {
         if (project === "lpg") {
-          // demo flag stored in commands.pump (lpg project)
-          const demoRow = await env.DB.prepare(
-            `SELECT pump FROM commands WHERE project = 'lpg'`
-          ).first();
-          const demo = demoRow ? Number(demoRow.pump) : 0;
-
-          if (demo) {
-            // fake alarming data
+          // Check per-user demo: only trigger for authenticated user's own demo flag
+          const u = await currentUser(request, env);
+          if (u && u.demo_lpg) {
             return json({
               mq5: 920, mq7: 880,
               red_led: 1, green_led: 0, buzzer: 1, fan: 1, alarm: 1,
@@ -335,11 +344,9 @@ export default {
             `SELECT mq5, mq7, red_led, green_led, buzzer, fan, alarm, temp, hum, ts
              FROM lpg_readings ORDER BY id DESC LIMIT 1`
           ).first();
-
           const cmd = await env.DB.prepare(
             `SELECT gas_cut FROM commands WHERE project = 'lpg'`
           ).first();
-
           return json({
             ...(row || {
               mq5: 0, mq7: 0, red_led: 0, green_led: 0,
@@ -352,11 +359,9 @@ export default {
 
         const row = await env.DB.prepare(
           `SELECT s1, s2, s3, ldr, rain, temp, hum, ts
-           FROM readings
-           WHERE project = 'areca' OR project IS NULL
+           FROM readings WHERE project = 'areca' OR project IS NULL
            ORDER BY id DESC LIMIT 1`
         ).first();
-
         return json(
           row || { s1: 0, s2: 0, s3: 0, ldr: 0, rain: 0, temp: 0, hum: 0, ts: 0 }
         );
@@ -369,7 +374,6 @@ export default {
     if (path === "/api/history" && method === "GET") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const project = (url.searchParams.get("project") || "areca").toLowerCase();
-
       try {
         if (project === "lpg") {
           const { results } = await env.DB.prepare(
@@ -378,11 +382,9 @@ export default {
           ).all();
           return json((results || []).reverse());
         }
-
         const { results } = await env.DB.prepare(
           `SELECT s1, s2, s3, ldr, rain, temp, hum, ts
-           FROM readings
-           WHERE project = 'areca' OR project IS NULL
+           FROM readings WHERE project = 'areca' OR project IS NULL
            ORDER BY id DESC LIMIT 30`
         ).all();
         return json((results || []).reverse());
@@ -400,13 +402,11 @@ export default {
         const { cut } = await request.json();
         const v = Number(cut) ? 1 : 0;
         const ts = Date.now();
-
         await env.DB.prepare(
           `INSERT INTO commands (project, gas_cut, updated_at)
            VALUES ('lpg', ?, ?)
            ON CONFLICT(project) DO UPDATE SET gas_cut = ?, updated_at = ?`
         ).bind(v, ts, v, ts).run();
-
         return json({ ok: true, gas_cut: v });
       } catch (e) {
         return json({ ok: false, error: e.message }, 400);
@@ -445,7 +445,7 @@ function randomHex(bytes) {
 }
 
 function generatePairCode() {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no confusing chars
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   let out = "";
   const arr = new Uint8Array(6);
   crypto.getRandomValues(arr);
@@ -453,7 +453,6 @@ function generatePairCode() {
   return out;
 }
 
-// PBKDF2-SHA256 using WebCrypto
 async function pbkdf2(password, saltHex, iterations, keyLen) {
   const enc = new TextEncoder();
   const pwKey = await crypto.subtle.importKey(
@@ -498,9 +497,7 @@ function timingSafeEqual(a, b) {
 
 function hexToBytes(hex) {
   const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(hex.substr(i * 2, 2), 16);
-  }
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
   return out;
 }
 
@@ -519,17 +516,22 @@ async function currentUser(request, env) {
   if (!token || !env.DB) return null;
   const now = Date.now();
   const row = await env.DB.prepare(
-    `SELECT s.user_id, s.expires_at, u.username, u.is_admin
+    `SELECT s.user_id, s.expires_at, u.username, u.is_admin, u.demo_lpg
      FROM sessions s JOIN users u ON s.user_id = u.id
      WHERE s.token = ?`
   ).bind(token).first();
   if (!row) return null;
   if (row.expires_at < now) return null;
-  return { id: row.user_id, username: row.username, is_admin: !!row.is_admin };
+  return {
+    id: row.user_id,
+    username: row.username,
+    is_admin: !!row.is_admin,
+    demo_lpg: !!row.demo_lpg,
+  };
 }
 
 // ============================================================
-// Dashboard UI (single-quote array to avoid backtick issues)
+// Dashboard UI
 // ============================================================
 const DASHBOARD_HTML = [
   '<!DOCTYPE html>',
@@ -625,19 +627,22 @@ const DASHBOARD_HTML = [
   '  .valve-card.flowing .valve-state { color:var(--warn); }',
   '  .env-warn { background:rgba(251,146,60,0.12); border:1px solid rgba(251,146,60,0.4); border-radius:10px; padding:12px 16px; margin-bottom:20px; font-size:13px; color:var(--orange); display:none; }',
   '  .env-warn.active { display:block; }',
-  '  .demo-btn { position:fixed; top:14px; right:14px; z-index:200; padding:8px 14px; border-radius:8px; background:var(--orange); color:#0b1120; font-weight:700; border:none; cursor:pointer; font-size:12px; letter-spacing:0.05em; }',
-  '  .demo-btn.on { background:var(--bad); color:#fff; }',
   '  .auth-panel { max-width:420px; margin:80px auto; background:var(--card); border:1px solid var(--card-2); border-radius:16px; padding:28px; }',
   '  .auth-panel h2 { margin:0 0 18px; font-size:20px; }',
   '  .auth-panel input { width:100%; padding:12px; background:var(--card-2); border:1px solid var(--card-2); border-radius:8px; color:var(--text); font-size:14px; margin-bottom:12px; }',
+  '  .auth-tabs { display:flex; gap:10px; margin-bottom:18px; }',
+  '  .auth-tab { flex:1; padding:10px; text-align:center; border-radius:8px; background:var(--card-2); color:var(--muted); cursor:pointer; font-weight:600; font-size:14px; border:1px solid transparent; }',
+  '  .auth-tab.active { color:var(--text); border-color:var(--accent); }',
   '  .device-list { background:var(--card); border:1px solid var(--card-2); border-radius:12px; padding:18px; margin-bottom:16px; }',
   '  .device-row { display:flex; justify-content:space-between; align-items:center; padding:10px 0; border-bottom:1px solid var(--card-2); font-size:14px; }',
   '  .device-row:last-child { border-bottom:none; }',
   '  .muted { color:var(--muted); font-size:12px; }',
+  '  .hidden { display:none; }',
   '</style>',
   '</head>',
   '<body>',
-  '<button class="demo-btn" id="demoBtn">DEMO</button>',
+
+  '<!-- Selector modal -->',
   '<div class="modal-backdrop hidden" id="selectorModal">',
   '  <div class="modal">',
   '    <h2>Choose Project</h2>',
@@ -646,36 +651,35 @@ const DASHBOARD_HTML = [
   '    <button class="project-btn" data-project="lpg">GasGuard — LPG Safety<small>MQ5 · MQ7 · DHT11 · Servo Valve</small></button>',
   '  </div>',
   '</div>',
-  '<div class="modal-backdrop hidden" id="loginModal">',
-  '  <div class="modal">',
-  '    <h2>Sign in</h2>',
-  '    <p>Use your account to view or control devices.</p>',
-  '    <input id="loginUser" placeholder="Username">',
-  '    <input id="loginPass" type="password" placeholder="Password">',
-  '    <button id="loginBtn">Sign in</button>',
-  '    <button class="ghost" id="loginCancel" style="margin-left:8px;">Cancel</button>',
-  '  </div>',
-  '</div>',
+
+  '<!-- Add device modal -->',
   '<div class="modal-backdrop hidden" id="pairModal">',
   '  <div class="modal">',
   '    <h2>Add Device</h2>',
-  '    <p>Enter the pair code shown on the device\'s serial monitor.</p>',
+  '    <p>Enter the pair code shown on the device serial monitor.</p>',
   '    <input id="pairCode" placeholder="e.g. A7K3M9" maxlength="6">',
   '    <button id="pairBtn">Claim Device</button>',
   '    <button class="ghost" id="pairCancel" style="margin-left:8px;">Cancel</button>',
   '  </div>',
   '</div>',
+
+  '<!-- Auth panel (shown when logged out) -->',
   '<div class="auth-panel" id="authPanel">',
   '  <h2>ArecaNet / GasGuard</h2>',
-  '  <p class="muted">Sign in to continue.</p>',
+  '  <div class="auth-tabs">',
+  '    <div class="auth-tab active" id="tabLogin">Sign in</div>',
+  '    <div class="auth-tab" id="tabSignup">New user</div>',
+  '  </div>',
   '  <input id="u" placeholder="Username">',
   '  <input id="p" type="password" placeholder="Password">',
-  '  <button id="signInBtn" style="width:100%;">Sign in</button>',
+  '  <button id="authSubmit" style="width:100%;">Sign in</button>',
   '</div>',
-  '<div id="appShell" style="display:none;">',
+
+  '<!-- App shell (shown when logged in) -->',
+  '<div id="appShell" class="hidden">',
   '<header>',
   '  <h1 id="title">Areca<span>Net</span></h1>',
-  '  <div style="display:flex;align-items:center;gap:12px;">',
+  '  <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">',
   '    <div class="status-pill"><span class="dot" id="dot"></span><span id="statusText">waiting…</span></div>',
   '    <button class="ghost" id="addDeviceBtn">Add Device</button>',
   '    <button class="ghost" id="devicesBtn">My Devices</button>',
@@ -683,10 +687,13 @@ const DASHBOARD_HTML = [
   '    <button class="ghost" id="logoutBtn">Logout</button>',
   '  </div>',
   '</header>',
-  '<div class="device-list" id="devicesPanel" style="display:none;">',
+
+  '<div class="device-list hidden" id="devicesPanel">',
   '  <div class="panel-title" style="margin-bottom:10px;">Connected Devices</div>',
   '  <div id="devicesRows"></div>',
   '</div>',
+
+  '<!-- ARECA -->',
   '<div id="arecaView">',
   '  <div class="safety-banner safe" id="arecaBanner">',
   '    <div>',
@@ -723,7 +730,9 @@ const DASHBOARD_HTML = [
   '    <canvas id="arecaChart" width="1200" height="180"></canvas>',
   '  </div>',
   '</div>',
-  '<div id="lpgView" style="display:none;">',
+
+  '<!-- LPG -->',
+  '<div id="lpgView" class="hidden">',
   '  <div class="safety-banner safe" id="safetyBanner">',
   '    <div>',
   '      <div class="safety-state">System Status</div>',
@@ -776,8 +785,17 @@ const DASHBOARD_HTML = [
   '      <button id="openValveBtn" class="ok">RESET / OPEN</button>',
   '    </div>',
   '  </div>',
+  '  <div class="control">',
+  '    <div>',
+  '      <div style="font-weight:600;">Demo Mode</div>',
+  '      <div class="muted">Simulate an active gas leak — affects only your devices</div>',
+  '    </div>',
+  '    <button id="demoBtn" class="demo">START DEMO</button>',
+  '  </div>',
   '</div>',
-  '</div>',
+
+  '</div>',  // appShell close
+
   '<script>',
   'const $ = id => document.getElementById(id);',
   'let token = localStorage.getItem("arecanet_token") || "";',
@@ -786,60 +804,96 @@ const DASHBOARD_HTML = [
   'let lastTs = 0;',
   'let polling = false;',
   'let demoOn = false;',
+  'let authMode = "login";',
+
   'function show(id) { $(id).classList.remove("hidden"); }',
   'function hide(id) { $(id).classList.add("hidden"); }',
+
   'function api(path, opts = {}) {',
   '  opts.headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});',
   '  if (token) opts.headers["Authorization"] = "Bearer " + token;',
   '  return fetch(path, opts).then(r => r.json());',
   '}',
-  'async function refreshMe() {',
-  '  if (!token) { $("authPanel").style.display = "block"; $("appShell").style.display = "none"; return false; }',
-  '  const r = await api("/api/auth/me");',
-  '  if (!r.ok) { token = ""; localStorage.removeItem("arecanet_token"); $("authPanel").style.display = "block"; $("appShell").style.display = "none"; return false; }',
-  '  me = r.user;',
-  '  $("authPanel").style.display = "none";',
-  '  $("appShell").style.display = "block";',
-  '  if (!currentProject) show("selectorModal");',
-  '  return true;',
+
+  // -------- Auth tabs --------
+  '$("tabLogin").addEventListener("click", () => setAuthMode("login"));',
+  '$("tabSignup").addEventListener("click", () => setAuthMode("signup"));',
+  'function setAuthMode(mode) {',
+  '  authMode = mode;',
+  '  $("tabLogin").classList.toggle("active", mode === "login");',
+  '  $("tabSignup").classList.toggle("active", mode === "signup");',
+  '  $("authSubmit").textContent = mode === "login" ? "Sign in" : "Create account";',
   '}',
-  '$("signInBtn").addEventListener("click", async () => {',
+
+  '$("authSubmit").addEventListener("click", async () => {',
   '  const username = $("u").value.trim();',
   '  const password = $("p").value;',
-  '  const r = await api("/api/auth/login", { method:"POST", body: JSON.stringify({ username, password }) });',
-  '  if (!r.ok) { alert(r.error || "login failed"); return; }',
+  '  if (!username || !password) { alert("Enter username and password"); return; }',
+  '  const endpoint = authMode === "login" ? "/api/auth/login" : "/api/auth/signup";',
+  '  const r = await api(endpoint, { method:"POST", body: JSON.stringify({ username, password }) });',
+  '  if (!r.ok) { alert(r.error || "auth failed"); return; }',
   '  token = r.token;',
   '  localStorage.setItem("arecanet_token", token);',
   '  await refreshMe();',
   '});',
+
   '$("logoutBtn").addEventListener("click", async () => {',
   '  await api("/api/auth/logout", { method:"POST" });',
   '  token = ""; localStorage.removeItem("arecanet_token"); localStorage.removeItem("arecanet_project");',
   '  location.reload();',
   '});',
-  '$("loginBtn").addEventListener("click", async () => {',
-  '  const username = $("loginUser").value.trim();',
-  '  const password = $("loginPass").value;',
-  '  const r = await api("/api/auth/login", { method:"POST", body: JSON.stringify({ username, password }) });',
-  '  if (!r.ok) { alert(r.error || "login failed"); return; }',
-  '  token = r.token; localStorage.setItem("arecanet_token", token);',
-  '  hide("loginModal"); await refreshMe();',
+
+  'async function refreshMe() {',
+  '  if (!token) { $("authPanel").style.display = "block"; $("appShell").classList.add("hidden"); return false; }',
+  '  const r = await api("/api/auth/me");',
+  '  if (!r.ok) { token = ""; localStorage.removeItem("arecanet_token"); $("authPanel").style.display = "block"; $("appShell").classList.add("hidden"); return false; }',
+  '  me = r.user;',
+  '  demoOn = !!r.demo_lpg;',
+  '  $("authPanel").style.display = "none";',
+  '  $("appShell").classList.remove("hidden");',
+  '  if (!currentProject) show("selectorModal");',
+  '  else applyProject(currentProject);',
+  '  syncDemoBtn();',
+  '  return true;',
+  '}',
+
+  // -------- Project selector --------
+  '$("selectorModal").addEventListener("click", e => {',
+  '  if (e.target.classList.contains("project-btn")) {',
+  '    currentProject = e.target.dataset.project;',
+  '    localStorage.setItem("arecanet_project", currentProject);',
+  '    hide("selectorModal");',
+  '    applyProject(currentProject);',
+  '  }',
   '});',
-  '$("loginCancel").addEventListener("click", () => hide("loginModal"));',
+  '$("switchBtn").addEventListener("click", () => show("selectorModal"));',
+
+  'function applyProject(project) {',
+  '  if (project === "lpg") {',
+  '    $("title").innerHTML = "Gas<span>Guard</span>";',
+  '    $("arecaView").classList.add("hidden");',
+  '    $("lpgView").classList.remove("hidden");',
+  '  } else {',
+  '    $("title").innerHTML = "Areca<span>Net</span>";',
+  '    $("arecaView").classList.remove("hidden");',
+  '    $("lpgView").classList.add("hidden");',
+  '  }',
+  '  lastTs = 0; poll();',
+  '}',
+
+  // -------- Add device / list --------
   '$("addDeviceBtn").addEventListener("click", () => show("pairModal"));',
   '$("pairCancel").addEventListener("click", () => hide("pairModal"));',
   '$("pairBtn").addEventListener("click", async () => {',
   '  const code = $("pairCode").value.trim().toUpperCase();',
   '  const r = await api("/api/device/claim", { method:"POST", body: JSON.stringify({ pair_code: code }) });',
   '  if (!r.ok) { alert(r.error || "claim failed"); return; }',
-  '  hide("pairModal");',
-  '  alert("Device claimed!");',
-  '  loadDevices();',
+  '  hide("pairModal"); alert("Device claimed!"); loadDevices();',
   '});',
   '$("devicesBtn").addEventListener("click", () => {',
   '  const p = $("devicesPanel");',
-  '  p.style.display = p.style.display === "none" ? "block" : "none";',
-  '  if (p.style.display === "block") loadDevices();',
+  '  p.classList.toggle("hidden");',
+  '  if (!p.classList.contains("hidden")) loadDevices();',
   '});',
   'async function loadDevices() {',
   '  const r = await api("/api/devices");',
@@ -851,32 +905,13 @@ const DASHBOARD_HTML = [
   '    const div = document.createElement("div");',
   '    div.className = "device-row";',
   '    const status = d.claimed ? "CLAIMED" : "UNCLAIMED";',
-  '    const owner = d.owner ? " owner:" + d.owner : "";',
+  '    const owner = d.owner ? " · owner:" + d.owner : "";',
   '    div.innerHTML = "<div><b>" + d.device_id + "</b> <span class=\\"muted\\">" + d.project + " · " + status + owner + "</span></div><div class=\\"muted\\">" + (d.ip_address || "") + "</div>";',
   '    rows.appendChild(div);',
   '  });',
   '}',
-  '$("selectorModal").addEventListener("click", e => {',
-  '  if (e.target.classList.contains("project-btn")) {',
-  '    currentProject = e.target.dataset.project;',
-  '    localStorage.setItem("arecanet_project", currentProject);',
-  '    hide("selectorModal");',
-  '    applyProject(currentProject);',
-  '  }',
-  '});',
-  '$("switchBtn").addEventListener("click", () => show("selectorModal"));',
-  'function applyProject(project) {',
-  '  if (project === "lpg") {',
-  '    $("title").innerHTML = "Gas<span>Guard</span>";',
-  '    $("arecaView").style.display = "none";',
-  '    $("lpgView").style.display = "block";',
-  '  } else {',
-  '    $("title").innerHTML = "Areca<span>Net</span>";',
-  '    $("arecaView").style.display = "block";',
-  '    $("lpgView").style.display = "none";',
-  '  }',
-  '  lastTs = 0; poll();',
-  '}',
+
+  // -------- Chart --------
   'function setBar(id, pct) { $(id).style.width = Math.max(0, Math.min(100, pct)) + "%"; }',
   'function setPill(id, on) { $(id).classList.toggle("on", !!on); }',
   'function drawLineChart(canvasId, rows, series) {',
@@ -908,6 +943,8 @@ const DASHBOARD_HTML = [
   '    ctx.stroke();',
   '  });',
   '}',
+
+  // -------- Renderers --------
   'function renderAreca(d) {',
   '  const s1 = Number(d.s1)||0, s2 = Number(d.s2)||0, s3 = Number(d.s3)||0;',
   '  const ldr = Number(d.ldr)||0, rain = Number(d.rain)||0;',
@@ -929,6 +966,7 @@ const DASHBOARD_HTML = [
   '  banner.classList.add(cls);',
   '  $("arecaTitle").textContent = state; $("arecaSub").textContent = sub;',
   '}',
+
   'function renderLpgSafety(d) {',
   '  const peak = Math.max(Number(d.mq5)||0, Number(d.mq7)||0);',
   '  const riskPct = Math.min(100, Math.round((peak / 1023) * 100));',
@@ -950,12 +988,13 @@ const DASHBOARD_HTML = [
   '  $("lpgTemp").textContent = d.temp; $("lpgHum").textContent = d.hum;',
   '  $("envWarn").classList.toggle("active", temp >= 35);',
   '}',
+
+  // -------- Poll --------
   'async function poll() {',
   '  if (!currentProject || !me || polling) return;',
   '  polling = true;',
   '  try {',
-  '    const r = await api("/api/latest?project=" + currentProject);',
-  '    const d = r;',
+  '    const d = await api("/api/latest?project=" + currentProject);',
   '    if (d.ts && d.ts !== lastTs) {',
   '      lastTs = d.ts;',
   '      const hist = await api("/api/history?project=" + currentProject);',
@@ -976,6 +1015,8 @@ const DASHBOARD_HTML = [
   '  } catch (e) { $("statusText").textContent = "fetch error"; }',
   '  finally { polling = false; }',
   '}',
+
+  // -------- Gas valve --------
   '$("cutValveBtn").addEventListener("click", async () => {',
   '  await api("/api/gas-cut", { method:"POST", body: JSON.stringify({ cut: 1 }) });',
   '  lastTs = 0; poll();',
@@ -984,18 +1025,26 @@ const DASHBOARD_HTML = [
   '  await api("/api/gas-cut", { method:"POST", body: JSON.stringify({ cut: 0 }) });',
   '  lastTs = 0; poll();',
   '});',
+
+  // -------- Demo toggle (inside app, only own devices) --------
+  'function syncDemoBtn() {',
+  '  const btn = $("demoBtn");',
+  '  if (!btn) return;',
+  '  btn.textContent = demoOn ? "STOP DEMO" : "START DEMO";',
+  '  btn.className = "demo" + (demoOn ? "-on" : "");',
+  '}',
   '$("demoBtn").addEventListener("click", async () => {',
-  '  demoOn = !demoOn;',
-  '  const r = await api("/api/demo", { method:"POST", body: JSON.stringify({ on: demoOn ? 1 : 0 }) });',
-  '  if (r.ok) {',
-  '    $("demoBtn").textContent = demoOn ? "DEMO ON" : "DEMO";',
-  '    $("demoBtn").className = "demo-btn" + (demoOn ? " on" : "");',
-  '    lastTs = 0; poll();',
-  '  }',
+  '  const next = !demoOn;',
+  '  const r = await api("/api/demo", { method:"POST", body: JSON.stringify({ on: next ? 1 : 0 }) });',
+  '  if (!r.ok) { alert(r.error || "demo failed"); return; }',
+  '  demoOn = next;',
+  '  syncDemoBtn();',
+  '  lastTs = 0; poll();',
   '});',
+
+  // -------- Boot --------
   '(async () => {',
-  '  const ok = await refreshMe();',
-  '  if (ok && currentProject) applyProject(currentProject);',
+  '  await refreshMe();',
   '})();',
   'setInterval(poll, 1000);',
   '</script>',
