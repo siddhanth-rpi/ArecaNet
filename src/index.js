@@ -1,5 +1,5 @@
 // ============================================================
-// ArecaNet / GasGuard Worker — complete, self-contained
+// ArecaNet / GasGuard Worker — fixed ping gauge + no-flicker devices
 // ============================================================
 
 export default {
@@ -21,7 +21,6 @@ export default {
 
     if (path === "/api/ping" && method === "GET") return json({ ok: true, ts: Date.now() });
 
-    // ---------- ADMIN BOOTSTRAP ----------
     if (path === "/api/admin/setup" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
@@ -35,7 +34,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- AUTH ----------
     if (path === "/api/auth/signup" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
@@ -86,7 +84,6 @@ export default {
       return json({ ok: true, user: { id: u.id, username: u.username, is_admin: !!u.is_admin }, demo_lpg: !!u.demo_lpg });
     }
 
-    // ---------- DEVICE REGISTER ----------
     if (path === "/api/device/register" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
@@ -111,7 +108,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- DEVICE CLAIM ----------
     if (path === "/api/device/claim" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
@@ -127,7 +123,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- DEVICES LIST ----------
     if (path === "/api/devices" && method === "GET") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
@@ -153,7 +148,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
-    // ---------- DEVICE ROLE ----------
     if (path === "/api/device/role" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
@@ -170,7 +164,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- DEVICE CONFIG ----------
     if (path === "/api/device/config" && method === "GET") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const deviceId = url.searchParams.get("device_id") || "";
@@ -182,7 +175,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
-    // ---------- DEVICE COMMANDS ----------
     if (path === "/api/device/command" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
@@ -226,7 +218,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
-    // ---------- DEVICE LOGS ----------
     if (path === "/api/device/log" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
@@ -248,7 +239,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
-    // ---------- CHILDREN ----------
     if (path === "/api/children" && method === "GET") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
@@ -276,7 +266,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
-    // ---------- REVERSE GEOCODE ----------
     if (path === "/api/reverse-geocode" && method === "GET") {
       const lat = url.searchParams.get("lat");
       const lon = url.searchParams.get("lon");
@@ -289,7 +278,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
-    // ---------- DEMO ----------
     if (path === "/api/demo" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
@@ -311,7 +299,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- REPORT ----------
     if (path === "/api/report" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
@@ -373,7 +360,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- LATEST / HISTORY ----------
     if (path === "/api/latest" && method === "GET") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const project = (url.searchParams.get("project") || "areca").toLowerCase();
@@ -405,7 +391,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
-    // ---------- GAS CUT / PUMP ----------
     if (path === "/api/gas-cut" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
@@ -438,7 +423,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- DASHBOARD ----------
     if (path === "/" || path === "/dashboard") {
       return new Response(DASHBOARD_HTML, { headers: { "Content-Type": "text/html; charset=utf-8" } });
     }
@@ -451,10 +435,7 @@ export default {
 // Helpers
 // ============================================================
 function json(obj, status = 200) {
-  return new Response(JSON.stringify(obj), {
-    status,
-    headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" },
-  });
+  return new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" } });
 }
 function randomHex(bytes) { const a = new Uint8Array(bytes); crypto.getRandomValues(a); return [...a].map(b => b.toString(16).padStart(2, "0")).join(""); }
 function generatePairCode() { const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; let out = ""; const a = new Uint8Array(6); crypto.getRandomValues(a); for (let i = 0; i < 6; i++) out += alphabet[a[i] % alphabet.length]; return out; }
@@ -482,7 +463,7 @@ async function currentUser(request, env) {
 }
 
 // ============================================================
-// DASHBOARD_HTML — full working array (no placeholders)
+// DASHBOARD_HTML — fixed ping gauge + no-flicker + responsive grid
 // ============================================================
 const DASHBOARD_HTML = [
   '<!DOCTYPE html>',
@@ -593,11 +574,12 @@ const DASHBOARD_HTML = [
   '  .tab-bar { display:flex; gap:8px; margin-bottom:16px; }',
   '  .tab-btn { padding:8px 16px; border-radius:8px; background:var(--card); color:var(--muted); border:1px solid var(--card-2); cursor:pointer; font-weight:600; font-size:13px; }',
   '  .tab-btn.active { color:var(--text); border-color:var(--accent); background:var(--card-2); }',
-  '  .device-card { background:var(--card); border:1px solid var(--card-2); border-radius:12px; padding:16px; margin-bottom:12px; }',
+  '  .device-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(420px,1fr)); gap:16px; }',
+  '  .device-card { background:var(--card); border:1px solid var(--card-2); border-radius:12px; padding:16px; min-width:0; }',
   '  .device-card h3 { margin:0 0 4px; font-size:16px; }',
   '  .device-kv { display:grid; grid-template-columns:110px 1fr; gap:4px 10px; font-size:12px; color:var(--muted); margin-top:8px; }',
   '  .device-kv b { color:var(--text); font-weight:600; }',
-  '  .serial-console { background:#000; border:1px solid var(--card-2); border-radius:8px; padding:12px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:#34d399; max-height:260px; overflow-y:auto; white-space:pre-wrap; word-break:break-all; }',
+  '  .serial-console { background:#000; border:1px solid var(--card-2); border-radius:8px; padding:12px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:#34d399; max-height:220px; overflow-y:auto; white-space:pre-wrap; word-break:break-all; }',
   '  .serial-input-row { display:flex; gap:8px; margin-top:10px; }',
   '  .serial-input-row input { flex:1; padding:10px; background:#000; border:1px solid var(--card-2); border-radius:8px; color:#34d399; font-family:ui-monospace,monospace; font-size:12px; }',
   '  .cmd-quick { display:flex; gap:6px; flex-wrap:wrap; margin-top:10px; }',
@@ -608,6 +590,11 @@ const DASHBOARD_HTML = [
   '  .ping-info { display:flex; flex-direction:column; gap:2px; }',
   '  .ping-info .label { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:0.06em; }',
   '  .ping-info .val { font-size:26px; font-weight:700; font-variant-numeric:tabular-nums; }',
+  '  .ping-info .status { font-size:11px; font-weight:700; letter-spacing:0.08em; }',
+  '  .ping-info .status.ok { color:var(--good); }',
+  '  .ping-info .status.warn { color:var(--warn); }',
+  '  .ping-info .status.bad { color:var(--bad); }',
+  '  @media (max-width: 480px) { .device-grid { grid-template-columns: 1fr; } }',
   '</style>',
   '</head>',
   '<body>',
@@ -794,7 +781,7 @@ const DASHBOARD_HTML = [
   '    <div class="panel-header">',
   '      <div class="panel-title">All Devices</div>',
   '    </div>',
-  '    <div id="devicesCards"></div>',
+  '    <div id="devicesCards" class="device-grid"></div>',
   '  </div>',
   '</div>',
 
@@ -811,6 +798,8 @@ const DASHBOARD_HTML = [
   'let authMode = "login";',
   'let editingDevice = "";',
   'let currentTab = "dashboard";',
+  'let deviceState = {};',
+  'let devicesInited = "";',
 
   'function show(id) { $(id).classList.remove("hidden"); }',
   'function hide(id) { $(id).classList.add("hidden"); }',
@@ -912,7 +901,7 @@ const DASHBOARD_HTML = [
   '  const code = $("pairCode").value.trim().toUpperCase();',
   '  const r = await api("/api/device/claim", { method:"POST", body: JSON.stringify({ pair_code: code }) });',
   '  if (!r.ok) { alert(r.error || "claim failed"); return; }',
-  '  hide("pairModal"); alert("Device claimed!"); loadDevices();',
+  '  hide("pairModal"); alert("Device claimed!"); devicesInited = ""; loadDevices();',
   '});',
 
   'function openRoleModal(deviceId, currentRole, currentParent) {',
@@ -929,53 +918,89 @@ const DASHBOARD_HTML = [
   '  const parent_id = $("roleParent").value.trim();',
   '  const r = await api("/api/device/role", { method:"POST", body: JSON.stringify({ device_id: editingDevice, role, parent_id }) });',
   '  if (!r.ok) { alert(r.error || "role failed"); return; }',
-  '  hide("roleModal"); loadDevices();',
+  '  hide("roleModal"); devicesInited = ""; loadDevices();',
   '});',
 
-  'function drawPingGauge(canvasId, pingMs) {',
+  'function drawPingGauge(canvasId, pingMs, isOnline) {',
   '  const c = document.getElementById(canvasId);',
   '  if (!c) return;',
   '  const ctx = c.getContext("2d");',
   '  const W = c.width, H = c.height;',
   '  ctx.clearRect(0, 0, W, H);',
   '  const cx = W / 2, cy = H - 8, r = Math.min(W, H * 2) / 2 - 14;',
-  '  const startAngle = Math.PI;',
-  '  const endAngle = 2 * Math.PI;',
+  '  const startAngle = Math.PI, endAngle = 2 * Math.PI;',
   '  const maxMs = 500;',
-  '  const clamped = Math.min(maxMs, Math.max(0, pingMs || 0));',
-  '  const needleAngle = startAngle + (clamped / maxMs) * Math.PI;',
+  '',
+  '  // Base arc — grey track',
   '  ctx.beginPath();',
   '  ctx.arc(cx, cy, r, startAngle, endAngle);',
   '  ctx.strokeStyle = "#273449";',
   '  ctx.lineWidth = 10;',
   '  ctx.stroke();',
-  '  const segs = [',
-  '    { from: 0, to: 100, color: "#34d399" },',
-  '    { from: 100, to: 250, color: "#fbbf24" },',
-  '    { from: 250, to: 500, color: "#f87171" },',
-  '  ];',
-  '  segs.forEach(s => {',
-  '    const a0 = startAngle + (s.from / maxMs) * Math.PI;',
-  '    const a1 = startAngle + (s.to / maxMs) * Math.PI;',
+  '',
+  '  if (!isOnline) {',
+  '    // OFFLINE — whole arc red, needle at 0 (left end)',
   '    ctx.beginPath();',
-  '    ctx.arc(cx, cy, r, a0, a1);',
-  '    ctx.strokeStyle = s.color;',
+  '    ctx.arc(cx, cy, r, startAngle, endAngle);',
+  '    ctx.strokeStyle = "#f87171";',
   '    ctx.lineWidth = 6;',
   '    ctx.stroke();',
-  '  });',
-  '  const nx = cx + Math.cos(needleAngle) * (r - 6);',
-  '  const ny = cy + Math.sin(needleAngle) * (r - 6);',
-  '  ctx.beginPath();',
-  '  ctx.moveTo(cx, cy);',
-  '  ctx.lineTo(nx, ny);',
-  '  ctx.strokeStyle = "#e2e8f0";',
-  '  ctx.lineWidth = 2.5;',
-  '  ctx.lineCap = "round";',
-  '  ctx.stroke();',
-  '  ctx.beginPath();',
-  '  ctx.arc(cx, cy, 4, 0, Math.PI * 2);',
-  '  ctx.fillStyle = "#e2e8f0";',
-  '  ctx.fill();',
+  '    const nx = cx + Math.cos(startAngle) * (r - 6);',
+  '    const ny = cy + Math.sin(startAngle) * (r - 6);',
+  '    ctx.beginPath();',
+  '    ctx.moveTo(cx, cy);',
+  '    ctx.lineTo(nx, ny);',
+  '    ctx.strokeStyle = "#e2e8f0";',
+  '    ctx.lineWidth = 2.5;',
+  '    ctx.lineCap = "round";',
+  '    ctx.stroke();',
+  '    ctx.beginPath();',
+  '    ctx.arc(cx, cy, 4, 0, Math.PI * 2);',
+  '    ctx.fillStyle = "#e2e8f0";',
+  '    ctx.fill();',
+  '    ctx.fillStyle = "#f87171";',
+  '    ctx.font = "bold 10px sans-serif";',
+  '    ctx.textAlign = "center";',
+  '    ctx.fillText("OFFLINE", cx, cy - 14);',
+  '  } else {',
+  '    // Segments: green 0-100, yellow 100-250, red 250-500',
+  '    const segs = [',
+  '      { from: 0, to: 100, color: "#34d399" },',
+  '      { from: 100, to: 250, color: "#fbbf24" },',
+  '      { from: 250, to: 500, color: "#f87171" },',
+  '    ];',
+  '    segs.forEach(s => {',
+  '      const a0 = startAngle + (s.from / maxMs) * Math.PI;',
+  '      const a1 = startAngle + (s.to / maxMs) * Math.PI;',
+  '      ctx.beginPath();',
+  '      ctx.arc(cx, cy, r, a0, a1);',
+  '      ctx.strokeStyle = s.color;',
+  '      ctx.lineWidth = 6;',
+  '      ctx.stroke();',
+  '    });',
+  '    const clamped = Math.min(maxMs, Math.max(0, pingMs || 0));',
+  '    const needleAngle = startAngle + (clamped / maxMs) * Math.PI;',
+  '    const nx = cx + Math.cos(needleAngle) * (r - 6);',
+  '    const ny = cy + Math.sin(needleAngle) * (r - 6);',
+  '    ctx.beginPath();',
+  '    ctx.moveTo(cx, cy);',
+  '    ctx.lineTo(nx, ny);',
+  '    ctx.strokeStyle = "#e2e8f0";',
+  '    ctx.lineWidth = 2.5;',
+  '    ctx.lineCap = "round";',
+  '    ctx.stroke();',
+  '    ctx.beginPath();',
+  '    ctx.arc(cx, cy, 4, 0, Math.PI * 2);',
+  '    ctx.fillStyle = "#e2e8f0";',
+  '    ctx.fill();',
+  '    // Ping number above the needle',
+  '    ctx.fillStyle = "#e2e8f0";',
+  '    ctx.font = "bold 11px sans-serif";',
+  '    ctx.textAlign = "center";',
+  '    ctx.fillText(Math.round(clamped) + " ms", cx, cy - 14);',
+  '  }',
+  '',
+  '  // 0 and 500 labels',
   '  ctx.fillStyle = "#94a3b8";',
   '  ctx.font = "9px sans-serif";',
   '  ctx.textAlign = "center";',
@@ -983,75 +1008,125 @@ const DASHBOARD_HTML = [
   '  ctx.fillText("500", cx + r, cy + 14);',
   '}',
 
+  'function deviceCardHtml(d) {',
+  '  const role = d.role || "parent";',
+  '  const parentInfo = role === "child" ? (d.parent_id || "(unassigned)") : "—";',
+  '  const status = d.claimed ? "CLAIMED" : "UNCLAIMED";',
+  '  const loc = (d.lat && d.lon) ? (d.lat.toFixed(4) + ", " + d.lon.toFixed(4)) : "";',
+  '  const id = d.device_id;',
+  '  return (',
+  '    "<div style=\\"display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;\\">" +',
+  '      "<div>" +',
+  '        "<h3>" + id + "</h3>" +',
+  '        "<div class=\\"muted\\">" + d.project + " · " + status + (d.owner ? " · owner:" + d.owner : "") + "</div>" +',
+  '      "</div>" +',
+  '      "<div style=\\"display:flex;gap:8px;\\">" +',
+  '        "<button class=\\"ghost\\" onclick=\\"openRoleModal(\\x27" + id + "\\x27,\\x27" + role + "\\x27,\\x27" + (d.parent_id || "") + "\\x27)\\">Edit Role</button>" +',
+  '      "</div>" +',
+  '    "</div>" +',
+  '    "<div class=\\"device-kv\\" id=\\"kv-" + id + "\\">" +',
+  '      "<span>Role</span><b>" + role + "</b>" +',
+  '      "<span>Parent</span><b>" + parentInfo + "</b>" +',
+  '      "<span>WiFi SSID</span><b>" + (d.wifi_ssid || "—") + "</b>" +',
+  '      "<span>Public IP</span><b>" + (d.public_ip || "—") + "</b>" +',
+  '      "<span>Internal IP</span><b>" + (d.ip_address || "—") + "</b>" +',
+  '      "<span>Last Online</span><b id=\\"seen-" + id + "\\">" + timeAgo(d.last_seen) + "</b>" +',
+  '      "<span>GPS</span><b id=\\"gps-" + id + "\\">" + (loc || "—") + "</b>" +',
+  '    "</div>" +',
+  '    "<div class=\\"ping-wrap\\">" +',
+  '      "<canvas class=\\"ping-gauge\\" id=\\"ping-" + id + "\\" width=\\"160\\" height=\\"100\\"></canvas>" +',
+  '      "<div class=\\"ping-info\\">" +',
+  '        "<div class=\\"label\\">Live Ping</div>" +',
+  '        "<div class=\\"val\\" id=\\"ping-val-" + id + "\\">— ms</div>" +',
+  '        "<div class=\\"status\\" id=\\"ping-st-" + id + "\\">OFFLINE</div>" +',
+  '      "</div>" +',
+  '    "</div>" +',
+  '    "<div class=\\"cmd-quick\\">" +',
+  '      "<button onclick=\\"sendCmd(\\x27" + id + "\\x27,\\x27status\\x27,\\x27\\x27)\\">status</button>" +',
+  '      "<button onclick=\\"sendCmd(\\x27" + id + "\\x27,\\x27ping\\x27,\\x27\\x27)\\">ping</button>" +',
+  '      "<button onclick=\\"sendCmd(\\x27" + id + "\\x27,\\x27pair\\x27,\\x27\\x27)\\">pair</button>" +',
+  '      "<button onclick=\\"sendCmd(\\x27" + id + "\\x27,\\x27list\\x27,\\x27\\x27)\\">list wifi</button>" +',
+  '      "<button onclick=\\"sendCmd(\\x27" + id + "\\x27,\\x27wifi-scan\\x27,\\x27\\x27)\\">wifi-scan</button>" +',
+  '      "<button onclick=\\"sendCmd(\\x27" + id + "\\x27,\\x27reboot\\x27,\\x27\\x27)\\">reboot</button>" +',
+  '    "</div>" +',
+  '    "<div class=\\"serial-input-row\\">" +',
+  '      "<input id=\\"cmd-" + id + "\\" placeholder=\\"Type command...\\">" +',
+  '      "<button onclick=\\"sendCustomCmd(\\x27" + id + "\\x27)\\">Send</button>" +',
+  '    "</div>" +',
+  '    "<div class=\\"serial-console\\" id=\\"console-" + id + "\\" style=\\"margin-top:10px;\\">Loading console...</div>"',
+  '  );',
+  '}',
+
+  'function updatePingUI(d) {',
+  '  const isOnline = d.last_seen && (Date.now() - d.last_seen) < 30000;',
+  '  const ping = Number(d.ping_ms) || 0;',
+  '  const v = document.getElementById("ping-val-" + d.device_id);',
+  '  const st = document.getElementById("ping-st-" + d.device_id);',
+  '  if (!isOnline) {',
+  '    if (v) v.textContent = "— ms";',
+  '    if (st) { st.textContent = "OFFLINE"; st.className = "status bad"; }',
+  '  } else {',
+  '    if (v) v.textContent = ping + " ms";',
+  '    if (st) {',
+  '      if (ping < 100) { st.textContent = "GOOD"; st.className = "status ok"; }',
+  '      else if (ping < 250) { st.textContent = "OK"; st.className = "status warn"; }',
+  '      else { st.textContent = "SLOW"; st.className = "status bad"; }',
+  '    }',
+  '  }',
+  '  drawPingGauge("ping-" + d.device_id, ping, isOnline);',
+  '}',
+
   'async function loadDevices() {',
   '  const r = await api("/api/devices");',
   '  if (!r.ok) return;',
   '  const wrap = $("devicesCards");',
-  '  wrap.innerHTML = "";',
-  '  if (!r.devices.length) { wrap.innerHTML = "<div class=\\"muted\\">No devices yet.</div>"; return; }',
-  '  r.devices.forEach(async d => {',
-  '    const card = document.createElement("div");',
-  '    card.className = "device-card";',
-  '    const status = d.claimed ? "CLAIMED" : "UNCLAIMED";',
-  '    const role = d.role || "parent";',
-  '    const parentInfo = role === "child" ? (d.parent_id || "(unassigned)") : "—";',
-  '    let loc = "";',
-  '    if (d.lat && d.lon) loc = d.lat.toFixed(4) + ", " + d.lon.toFixed(4);',
-  '    card.innerHTML =',
-  '      "<div style=\\"display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;\\">" +',
-  '        "<div>" +',
-  '          "<h3>" + d.device_id + "</h3>" +',
-  '          "<div class=\\"muted\\">" + d.project + " · " + status + (d.owner ? " · owner:" + d.owner : "") + "</div>" +',
-  '        "</div>" +',
-  '        "<div style=\\"display:flex;gap:8px;\\">" +',
-  '          "<button class=\\"ghost\\" onclick=\\"openRoleModal(\\x27" + d.device_id + "\\x27,\\x27" + role + "\\x27,\\x27" + (d.parent_id || "") + "\\x27)\\">Edit Role</button>" +',
-  '        "</div>" +',
-  '      "</div>" +',
-  '      "<div class=\\"device-kv\\">" +',
-  '        "<span>Role</span><b>" + role + "</b>" +',
-  '        "<span>Parent</span><b>" + parentInfo + "</b>" +',
-  '        "<span>WiFi SSID</span><b>" + (d.wifi_ssid || "—") + "</b>" +',
-  '        "<span>Public IP</span><b>" + (d.public_ip || "—") + "</b>" +',
-  '        "<span>Internal IP</span><b>" + (d.ip_address || "—") + "</b>" +',
-  '        "<span>Last Online</span><b>" + timeAgo(d.last_seen) + "</b>" +',
-  '        "<span>GPS</span><b id=\\"gps-" + d.device_id + "\\">" + (loc || "—") + "</b>" +',
-  '      "</div>" +',
-  '      "<div class=\\"ping-wrap\\">" +',
-  '        "<canvas class=\\"ping-gauge\\" id=\\"ping-" + d.device_id + "\\" width=\\"160\\" height=\\"100\\"></canvas>" +',
-  '        "<div class=\\"ping-info\\">" +',
-  '          "<div class=\\"label\\">Live Ping</div>" +',
-  '          "<div class=\\"val\\" id=\\"ping-val-" + d.device_id + "\\">" + (d.ping_ms || 0) + " ms</div>" +',
-  '        "</div>" +',
-  '      "</div>" +',
-  '      "<div class=\\"cmd-quick\\">" +',
-  '        "<button onclick=\\"sendCmd(\\x27" + d.device_id + "\\x27,\\x27status\\x27,\\x27\\x27)\\">status</button>" +',
-  '        "<button onclick=\\"sendCmd(\\x27" + d.device_id + "\\x27,\\x27ping\\x27,\\x27\\x27)\\">ping</button>" +',
-  '        "<button onclick=\\"sendCmd(\\x27" + d.device_id + "\\x27,\\x27pair\\x27,\\x27\\x27)\\">pair</button>" +',
-  '        "<button onclick=\\"sendCmd(\\x27" + d.device_id + "\\x27,\\x27list\\x27,\\x27\\x27)\\">list wifi</button>" +',
-  '        "<button onclick=\\"sendCmd(\\x27" + d.device_id + "\\x27,\\x27wifi-scan\\x27,\\x27\\x27)\\">wifi-scan</button>" +',
-  '        "<button onclick=\\"sendCmd(\\x27" + d.device_id + "\\x27,\\x27reboot\\x27,\\x27\\x27)\\">reboot</button>" +',
-  '      "</div>" +',
-  '      "<div class=\\"serial-input-row\\">" +',
-  '        "<input id=\\"cmd-" + d.device_id + "\\" placeholder=\\"Type command...\\">" +',
-  '        "<button onclick=\\"sendCustomCmd(\\x27" + d.device_id + "\\x27)\\">Send</button>" +',
-  '      "</div>" +',
-  '      "<div class=\\"serial-console\\" id=\\"console-" + d.device_id + "\\" style=\\"margin-top:10px;\\">Loading console...</div>";',
-  '    wrap.appendChild(card);',
-  '    if (loc) {',
-  '      fetch("/api/reverse-geocode?lat=" + d.lat + "&lon=" + d.lon).then(x => x.json()).then(g => {',
-  '        if (g.ok) {',
-  '          const parts = [g.city, g.state, g.country].filter(Boolean).join(", ");',
-  '          const el = document.getElementById("gps-" + d.device_id);',
-  '          if (el) el.textContent = loc + (parts ? " · " + parts : "");',
-  '        }',
-  '      }).catch(() => {});',
+  '  const ids = r.devices.map(d => d.device_id).sort().join(",");',
+  '  const firstBuild = !devicesInited || devicesInited !== ids;',
+  '  if (firstBuild) {',
+  '    wrap.innerHTML = "";',
+  '    r.devices.forEach(d => {',
+  '      const card = document.createElement("div");',
+  '      card.className = "device-card";',
+  '      card.id = "card-" + d.device_id;',
+  '      card.innerHTML = deviceCardHtml(d);',
+  '      wrap.appendChild(card);',
+  '    });',
+  '    devicesInited = ids;',
+  '    r.devices.forEach(d => {',
+  '      if (d.lat && d.lon) {',
+  '        fetch("/api/reverse-geocode?lat=" + d.lat + "&lon=" + d.lon).then(x => x.json()).then(g => {',
+  '          if (g.ok) {',
+  '            const parts = [g.city, g.state, g.country].filter(Boolean).join(", ");',
+  '            const el = document.getElementById("gps-" + d.device_id);',
+  '            if (el) el.textContent = d.lat.toFixed(4) + ", " + d.lon.toFixed(4) + (parts ? " · " + parts : "");',
+  '          }',
+  '        }).catch(() => {});',
+  '      }',
+  '      loadConsole(d.device_id);',
+  '    });',
+  '  }',
+  '  r.devices.forEach(d => {',
+  '    const prev = deviceState[d.device_id] || {};',
+  '    if (prev.role !== d.role || prev.parent_id !== d.parent_id || prev.wifi_ssid !== d.wifi_ssid || prev.public_ip !== d.public_ip || prev.ip_address !== d.ip_address) {',
+  '      const kv = document.getElementById("kv-" + d.device_id);',
+  '      if (kv) {',
+  '        const role = d.role || "parent";',
+  '        const parentInfo = role === "child" ? (d.parent_id || "(unassigned)") : "—";',
+  '        kv.innerHTML =',
+  '          "<span>Role</span><b>" + role + "</b>" +',
+  '          "<span>Parent</span><b>" + parentInfo + "</b>" +',
+  '          "<span>WiFi SSID</span><b>" + (d.wifi_ssid || "—") + "</b>" +',
+  '          "<span>Public IP</span><b>" + (d.public_ip || "—") + "</b>" +',
+  '          "<span>Internal IP</span><b>" + (d.ip_address || "—") + "</b>" +',
+  '          "<span>Last Online</span><b id=\\"seen-" + d.device_id + "\\">" + timeAgo(d.last_seen) + "</b>" +',
+  '          "<span>GPS</span><b id=\\"gps-" + d.device_id + "\\">" + (document.getElementById("gps-" + d.device_id)?.textContent || "—") + "</b>";',
+  '      }',
+  '    } else {',
+  '      const seenEl = document.getElementById("seen-" + d.device_id);',
+  '      if (seenEl) seenEl.textContent = timeAgo(d.last_seen);',
   '    }',
-  '    setTimeout(() => {',
-  '      drawPingGauge("ping-" + d.device_id, d.ping_ms || 0);',
-  '      const v = document.getElementById("ping-val-" + d.device_id);',
-  '      if (v) v.textContent = (d.ping_ms || 0) + " ms";',
-  '    }, 100);',
-  '    loadConsole(d.device_id);',
+  '    updatePingUI(d);',
+  '    deviceState[d.device_id] = d;',
   '  });',
   '}',
 
@@ -1071,6 +1146,7 @@ const DASHBOARD_HTML = [
   '  loadConsole(deviceId);',
   '};',
 
+  'let lastConsoleHash = {};',
   'async function loadConsole(deviceId) {',
   '  const el = document.getElementById("console-" + deviceId);',
   '  if (!el) return;',
@@ -1093,8 +1169,11 @@ const DASHBOARD_HTML = [
   '    });',
   '  }',
   '  if (!html) html = "No output yet.";',
-  '  el.innerHTML = html;',
-  '  el.scrollTop = el.scrollHeight;',
+  '  if (lastConsoleHash[deviceId] !== html) {',
+  '    lastConsoleHash[deviceId] = html;',
+  '    el.innerHTML = html;',
+  '    el.scrollTop = el.scrollHeight;',
+  '  }',
   '}',
 
   'function setBar(id, pct) { $(id).style.width = Math.max(0, Math.min(100, pct)) + "%"; }',
@@ -1237,18 +1316,7 @@ const DASHBOARD_HTML = [
 
   '(async () => { await refreshMe(); })();',
   'setInterval(poll, 1000);',
-  'setInterval(() => { if (currentTab === "devices" && token) loadDevices(); }, 5000);',
-  'setInterval(() => {',
-  '  if (currentTab !== "devices" || !token) return;',
-  '  api("/api/devices").then(r => {',
-  '    if (!r.ok) return;',
-  '    r.devices.forEach(d => {',
-  '      drawPingGauge("ping-" + d.device_id, d.ping_ms || 0);',
-  '      const v = document.getElementById("ping-val-" + d.device_id);',
-  '      if (v) v.textContent = (d.ping_ms || 0) + " ms";',
-  '    });',
-  '  });',
-  '}, 3000);',
+  'setInterval(() => { if (currentTab === "devices" && token) loadDevices(); }, 3000);',
   '</script>',
   '</body>',
   '</html>'
