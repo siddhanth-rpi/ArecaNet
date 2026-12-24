@@ -357,17 +357,132 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     width: 0%;
     transition: width 0.3s ease;
   }
-  .badge {
-    display: inline-block;
-    padding: 2px 8px;
-    border-radius: 6px;
+
+  /* ===== IMMERSIVE SAFETY HEADER FOR LPG ===== */
+  .safety-banner {
+    border-radius: 14px;
+    padding: 24px;
+    margin-bottom: 24px;
+    border: 1px solid var(--card-2);
+    background: linear-gradient(135deg, #132a1f, #0b1120);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 20px;
+    transition: all 0.4s ease;
+  }
+  .safety-banner.warn {
+    background: linear-gradient(135deg, #3a2c0a, #0b1120);
+    border-color: rgba(251, 191, 36, 0.4);
+  }
+  .safety-banner.critical {
+    background: linear-gradient(135deg, #450a0a, #0b1120);
+    border-color: rgba(248, 113, 113, 0.6);
+    animation: pulseBorder 1.2s infinite;
+  }
+  @keyframes pulseBorder {
+    0%,100% { box-shadow: 0 0 0 0 rgba(248, 113, 113, 0.4); }
+    50% { box-shadow: 0 0 24px 4px rgba(248, 113, 113, 0.35); }
+  }
+  .safety-state {
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .safety-title {
+    font-size: 32px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    line-height: 1.1;
+  }
+  .safety-banner.safe .safety-title { color: var(--good); }
+  .safety-banner.warn .safety-title { color: var(--warn); }
+  .safety-banner.critical .safety-title { color: var(--bad); }
+
+  .safety-sub {
+    color: var(--muted);
+    font-size: 13px;
+    margin-top: 6px;
+  }
+
+  /* Risk gauge */
+  .risk-box {
+    min-width: 260px;
+    flex: 1;
+  }
+  .risk-header {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 8px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+  }
+  .risk-track {
+    height: 12px;
+    background: var(--card-2);
+    border-radius: 999px;
+    overflow: hidden;
+    position: relative;
+  }
+  .risk-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #34d399, #fbbf24, #f87171);
+    transition: width 0.5s ease;
+  }
+  .risk-label {
+    margin-top: 8px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .risk-label b { color: var(--text); }
+
+  /* Hardware action pills */
+  .hw-strip {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+  }
+  .hw-pill {
+    display: flex;
+    align-items: center;
+    gap: 6px;
     font-size: 12px;
     font-weight: 600;
-    margin-top: 4px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: var(--card-2);
+    color: var(--muted);
+    border: 1px solid transparent;
   }
-  .badge.on { background: rgba(52, 211, 153, 0.15); color: var(--good); }
-  .badge.off { background: rgba(148, 163, 184, 0.15); color: var(--muted); }
-  .badge.bad { background: rgba(248, 113, 113, 0.18); color: var(--bad); }
+  .hw-pill .led {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #475569;
+  }
+  .hw-pill.on {
+    color: var(--text);
+    border-color: rgba(52, 211, 153, 0.35);
+    background: rgba(52, 211, 153, 0.1);
+  }
+  .hw-pill.on .led {
+    background: var(--good);
+    box-shadow: 0 0 8px var(--good);
+  }
+  .hw-pill.alarm.on {
+    border-color: rgba(248, 113, 113, 0.45);
+    background: rgba(248, 113, 113, 0.12);
+  }
+  .hw-pill.alarm.on .led {
+    background: var(--bad);
+    box-shadow: 0 0 8px var(--bad);
+  }
 
   .panel {
     background: var(--card);
@@ -464,23 +579,33 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     font-size: 12px; margin-top: 4px;
   }
 
-  .alarm-banner {
-    display: none;
-    background: var(--bad);
-    color: #fff;
-    padding: 14px 18px;
-    border-radius: 10px;
-    margin-bottom: 20px;
-    font-weight: 700;
-    font-size: 15px;
-    text-align: center;
-    letter-spacing: 0.02em;
+  .valve-card {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: var(--card);
+    border: 1px solid var(--card-2);
+    border-radius: 12px;
+    padding: 18px;
+    margin-bottom: 24px;
   }
-  .alarm-banner.active {
-    display: block;
-    animation: pulse 1s infinite;
+  .valve-card.cut {
+    border-color: rgba(52, 211, 153, 0.4);
+    background: rgba(52, 211, 153, 0.06);
   }
-  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.7; } }
+  .valve-card.flowing {
+    border-color: rgba(251, 191, 36, 0.4);
+    background: rgba(251, 191, 36, 0.05);
+  }
+  .valve-title { font-size: 14px; font-weight: 600; }
+  .valve-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .valve-state {
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+  }
+  .valve-card.cut .valve-state { color: var(--good); }
+  .valve-card.flowing .valve-state { color: var(--warn); }
 </style>
 </head>
 <body>
@@ -495,7 +620,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       </button>
       <button class="project-btn" data-project="lpg">
         GasGuard — LPG Safety
-        <small>MQ5 · MQ7 · Buzzer · Fan · Servo Gas Valve</small>
+        <small>MQ5 · MQ7 · Exhaust · Auto Valve Cut</small>
       </button>
     </div>
   </div>
@@ -511,9 +636,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
   </header>
 
-  <div class="alarm-banner" id="alarmBanner">⚠ GAS ALARM ACTIVE — VALVE STATUS BELOW ⚠</div>
-
-  <!-- AREACA VIEW -->
+  <!-- ================= ARECA VIEW ================= -->
   <div id="arecaView">
     <div class="grid">
       <div class="card"><div class="label">Soil 15 cm</div><div class="value"><span id="s1">–</span><span class="unit">raw</span></div><div class="bar"><div id="s1bar"></div></div></div>
@@ -538,25 +661,51 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- LPG VIEW -->
+  <!-- ================= LPG VIEW ================= -->
   <div id="lpgView" style="display:none;">
-    <div class="grid">
-      <div class="card"><div class="label">MQ-5 (LPG)</div><div class="value"><span id="mq5">–</span><span class="unit">raw</span></div><div class="bar"><div id="mq5bar"></div></div></div>
-      <div class="card"><div class="label">MQ-7 (CO/Gas)</div><div class="value"><span id="mq7">–</span><span class="unit">raw</span></div><div class="bar"><div id="mq7bar"></div></div></div>
-      <div class="card"><div class="label">Red LED</div><div class="value"><span id="redLed">–</span></div></div>
-      <div class="card"><div class="label">Green LED</div><div class="value"><span id="greenLed">–</span></div></div>
-      <div class="card"><div class="label">Buzzer</div><div class="value"><span id="buzzer">–</span></div></div>
-      <div class="card"><div class="label">Exhaust Fan</div><div class="value"><span id="fan">–</span></div></div>
-      <div class="card">
-        <div class="label">Gas Valve (Servo)</div>
-        <div class="value" id="valveStatus">–</div>
-        <div id="valveBadge" class="badge off">–</div>
+
+    <!-- Immersive Safety Banner + Risk Factor -->
+    <div class="safety-banner safe" id="safetyBanner">
+      <div>
+        <div class="safety-state" id="safetyState">System Status</div>
+        <div class="safety-title" id="safetyTitle">ALL CLEAR</div>
+        <div class="safety-sub" id="safetySub">No combustible gas or CO detected in the monitored zone.</div>
+        <div class="hw-strip">
+          <div class="hw-pill" id="pillBuzzer"><span class="led"></span>Buzzer</div>
+          <div class="hw-pill" id="pillFan"><span class="led"></span>Exhaust Fan</div>
+          <div class="hw-pill alarm" id="pillRed"><span class="led"></span>Alarm LED</div>
+          <div class="hw-pill" id="pillGreen"><span class="led"></span>Safe LED</div>
+        </div>
       </div>
+
+      <div class="risk-box">
+        <div class="risk-header">
+          <span>Explosion / Leak Risk Factor</span>
+          <span id="riskPct">0%</span>
+        </div>
+        <div class="risk-track"><div class="risk-fill" id="riskFill"></div></div>
+        <div class="risk-label">Highest sensor: <b id="riskPeak">0</b> / 1023</div>
+      </div>
+    </div>
+
+    <!-- Sensor cards -->
+    <div class="grid">
+      <div class="card"><div class="label">MQ-5 — LPG / Combustible</div><div class="value"><span id="mq5">–</span><span class="unit">raw</span></div><div class="bar"><div id="mq5bar"></div></div></div>
+      <div class="card"><div class="label">MQ-7 — Carbon Monoxide</div><div class="value"><span id="mq7">–</span><span class="unit">raw</span></div><div class="bar"><div id="mq7bar"></div></div></div>
+    </div>
+
+    <!-- Gas Valve status bar -->
+    <div class="valve-card flowing" id="valveCard">
+      <div>
+        <div class="valve-title">Main LPG Supply Valve (Servo)</div>
+        <div class="valve-sub" id="valveSub">Valve open — gas flowing to appliances</div>
+      </div>
+      <div class="valve-state" id="valveState">OPEN</div>
     </div>
 
     <div class="panel">
       <div class="panel-header">
-        <div class="panel-title">Gas Sensor History</div>
+        <div class="panel-title">Gas Concentration History</div>
         <div class="legend">
           <span><div class="swatch" style="background:#22d3ee"></div>MQ-5</span>
           <span><div class="swatch" style="background:#fbbf24"></div>MQ-7</span>
@@ -567,8 +716,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     <div class="control">
       <div>
-        <div style="font-weight:600;margin-bottom:4px;">Gas Valve Control</div>
-        <div style="font-size:13px;color:var(--muted);">Turn off the main LPG supply using the servo valve</div>
+        <div style="font-weight:600;margin-bottom:4px;">Emergency Valve Override</div>
+        <div style="font-size:13px;color:var(--muted);">Close or reopen the main LPG line manually from here</div>
       </div>
       <div style="display:flex;gap:10px;">
         <button id="cutValveBtn" class="danger">CUT GAS</button>
@@ -613,9 +762,8 @@ function setBar(id, pct) {
   $(id).style.width = Math.max(0, Math.min(100, pct)) + "%";
 }
 
-function badgeFor(val) {
-  if (val) return '<span class="badge on">ON</span>';
-  return '<span class="badge off">OFF</span>';
+function setPill(id, on) {
+  $(id).classList.toggle("on", !!on);
 }
 
 function drawLineChart(canvasId, rows, series) {
@@ -664,6 +812,51 @@ function drawLineChart(canvasId, rows, series) {
   });
 }
 
+function renderLpgSafety(d) {
+  const peak = Math.max(Number(d.mq5) || 0, Number(d.mq7) || 0);
+  const riskPct = Math.min(100, Math.round((peak / 1023) * 100));
+
+  $("riskPct").textContent = riskPct + "%";
+  $("riskFill").style.width = riskPct + "%";
+  $("riskPeak").textContent = peak;
+
+  const banner = $("safetyBanner");
+  banner.classList.remove("safe", "warn", "critical");
+
+  let state = "ALL CLEAR";
+  let sub = "No combustible gas or CO detected in the monitored zone.";
+
+  if (Number(d.alarm) || riskPct >= 70) {
+    banner.classList.add("critical");
+    state = "GAS LEAK DETECTED";
+    sub = "Alarm active — exhaust running, main valve cutting.";
+  } else if (riskPct >= 35) {
+    banner.classList.add("warn");
+    state = "ELEVATED RISK";
+    sub = "Gas concentration rising. Monitoring closely.";
+  } else {
+    banner.classList.add("safe");
+  }
+
+  $("safetyTitle").textContent = state;
+  $("safetyState").textContent = "System Status";
+  $("safetySub").textContent = sub;
+
+  setPill("pillBuzzer", d.buzzer);
+  setPill("pillFan", d.fan);
+  setPill("pillRed", d.red_led);
+  setPill("pillGreen", d.green_led);
+
+  const cut = Number(d.gas_cut) || 0;
+  const valveCard = $("valveCard");
+  valveCard.classList.toggle("cut", cut === 1);
+  valveCard.classList.toggle("flowing", cut === 0);
+  $("valveState").textContent = cut ? "CUT" : "OPEN";
+  $("valveSub").textContent = cut
+    ? "Servo rotated 90° — supply line physically closed."
+    : "Valve open — gas flowing to appliances.";
+}
+
 async function poll() {
   if (!currentProject || polling) return;
   polling = true;
@@ -679,21 +872,11 @@ async function poll() {
       if (currentProject === "lpg") {
         $("mq5").textContent = d.mq5;
         $("mq7").textContent = d.mq7;
-        $("redLed").innerHTML = badgeFor(d.red_led);
-        $("greenLed").innerHTML = badgeFor(d.green_led);
-        $("buzzer").innerHTML = badgeFor(d.buzzer);
-        $("fan").innerHTML = badgeFor(d.fan);
-
-        const cut = Number(d.gas_cut) || 0;
-        $("valveStatus").textContent = cut ? "CLOSED" : "OPEN";
-        $("valveStatus").style.color = cut ? "var(--good)" : "var(--warn)";
-        $("valveBadge").textContent = cut ? "SAFE — CUT" : "FLOWING";
-        $("valveBadge").className = "badge " + (cut ? "on" : "bad");
 
         setBar("mq5bar", d.mq5 / 1023 * 100);
         setBar("mq7bar", d.mq7 / 1023 * 100);
 
-        $("alarmBanner").classList.toggle("active", !!d.alarm);
+        renderLpgSafety(d);
 
         drawLineChart("lpgChart", hist, [
           { key: "mq5", color: "#22d3ee" },
