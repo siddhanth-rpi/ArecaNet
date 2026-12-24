@@ -3,7 +3,7 @@ export default {
     const url = new URL(request.url);
 
     // ============================================================
-    // POST /api/report  — ESP telemetry for both projects
+    // POST /api/report — ESP telemetry for both projects
     // ============================================================
     if (url.pathname === "/api/report" && request.method === "POST") {
       if (!env.DB) return json({ ok: false, error: "D1 binding 'DB' missing" }, 500);
@@ -12,10 +12,9 @@ export default {
         const project = (d.project || "areca").toString().toLowerCase();
         const ts = Date.now();
 
-        // ---------- Friend's LPG / Gas Safety project ----------
+        // ---------- LPG / Gas Safety project ----------
         if (project === "lpg") {
           const alarm = Number(d.alarm) || 0;
-          const servo = Number(d.servo) || 0; // 0 = open/flowing, 1 = closed/cut
 
           await env.DB.prepare(
             `INSERT INTO lpg_readings
@@ -34,7 +33,6 @@ export default {
             )
             .run();
 
-          // Check if dashboard/user requested a manual gas cut-off
           const cmd = await env.DB.prepare(
             `SELECT gas_cut FROM commands WHERE project = 'lpg'`
           ).first();
@@ -143,49 +141,55 @@ export default {
     }
 
     // ============================================================
-    // POST /api/gas-cut  — Manually cut the LPG gas valve via servo
+    // POST /api/gas-cut — Manually cut LPG gas valve via servo
     // ============================================================
     if (url.pathname === "/api/gas-cut" && request.method === "POST") {
       if (!env.DB) return json({ ok: false, error: "D1 binding 'DB' missing" }, 500);
       try {
-        const { cut } = await request.json(); // 1 = close valve, 0 = reset/open
+        const { cut } = await request.json();
+        const v = Number(cut) ? 1 : 0;
+        const ts = Date.now();
+
         await env.DB.prepare(
           `INSERT INTO commands (project, gas_cut, updated_at)
            VALUES ('lpg', ?, ?)
            ON CONFLICT(project) DO UPDATE SET gas_cut = ?, updated_at = ?`
         )
-          .bind(Number(cut) ? 1 : 0, Date.now(), Number(cut) ? 1 : 0, Date.now())
+          .bind(v, ts, v, ts)
           .run();
 
-        return json({ ok: true, gas_cut: Number(cut) ? 1 : 0 });
+        return json({ ok: true, gas_cut: v });
       } catch (e) {
         return json({ ok: false, error: e.message }, 400);
       }
     }
 
     // ============================================================
-    // POST /api/pump  — Future areca pump control
+    // POST /api/pump — Future areca pump control
     // ============================================================
     if (url.pathname === "/api/pump" && request.method === "POST") {
       if (!env.DB) return json({ ok: false, error: "D1 binding 'DB' missing" }, 500);
       try {
         const { pump } = await request.json();
+        const v = Number(pump) ? 1 : 0;
+        const ts = Date.now();
+
         await env.DB.prepare(
           `INSERT INTO commands (project, pump, updated_at)
            VALUES ('areca', ?, ?)
            ON CONFLICT(project) DO UPDATE SET pump = ?, updated_at = ?`
         )
-          .bind(Number(pump) ? 1 : 0, Date.now(), Number(pump) ? 1 : 0, Date.now())
+          .bind(v, ts, v, ts)
           .run();
 
-        return json({ ok: true, pump: Number(pump) ? 1 : 0 });
+        return json({ ok: true, pump: v });
       } catch (e) {
         return json({ ok: false, error: e.message }, 400);
       }
     }
 
     // ============================================================
-    // POST /api/push/register  — Android FCM token registration
+    // POST /api/push/register — Android FCM token registration
     // ============================================================
     if (url.pathname === "/api/push/register" && request.method === "POST") {
       if (!env.DB) return json({ ok: false, error: "D1 binding 'DB' missing" }, 500);
@@ -205,7 +209,7 @@ export default {
     }
 
     // ============================================================
-    // GET /api/commands?project=lpg  — ESP can poll this if needed
+    // GET /api/commands?project=lpg
     // ============================================================
     if (url.pathname === "/api/commands" && request.method === "GET") {
       if (!env.DB) return json({ ok: false, error: "D1 binding 'DB' missing" }, 500);
@@ -223,7 +227,7 @@ export default {
     }
 
     // ============================================================
-    // Dashboard HTML
+    // Dashboard UI
     // ============================================================
     if (url.pathname === "/" || url.pathname === "/dashboard") {
       return new Response(DASHBOARD_HTML, {
@@ -321,7 +325,6 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     border-radius: 12px;
     padding: 18px;
     border: 1px solid var(--card-2);
-    position: relative;
   }
   .card .label {
     font-size: 11px;
@@ -431,7 +434,6 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   button.ok { background: var(--good); color: #0b1120; }
   button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--card-2); }
 
-  /* Modal */
   .modal-backdrop {
     position: fixed; inset: 0;
     background: rgba(11, 17, 32, 0.85);
@@ -483,7 +485,6 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 </head>
 <body>
 
-  <!-- Selector Modal -->
   <div class="modal-backdrop" id="selectorModal">
     <div class="modal">
       <h2>Choose Project</h2>
@@ -512,7 +513,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
   <div class="alarm-banner" id="alarmBanner">⚠ GAS ALARM ACTIVE — VALVE STATUS BELOW ⚠</div>
 
-  <!-- ================= ARECA VIEW ================= -->
+  <!-- AREACA VIEW -->
   <div id="arecaView">
     <div class="grid">
       <div class="card"><div class="label">Soil 15 cm</div><div class="value"><span id="s1">–</span><span class="unit">raw</span></div><div class="bar"><div id="s1bar"></div></div></div>
@@ -537,7 +538,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- ================= LPG VIEW ================= -->
+  <!-- LPG VIEW -->
   <div id="lpgView" style="display:none;">
     <div class="grid">
       <div class="card"><div class="label">MQ-5 (LPG)</div><div class="value"><span id="mq5">–</span><span class="unit">raw</span></div><div class="bar"><div id="mq5bar"></div></div></div>
@@ -582,7 +583,6 @@ let currentProject = localStorage.getItem("arecanet_project") || "";
 let lastTs = 0;
 let polling = false;
 
-// ---- Selector ----
 function openSelector() { $("selectorModal").classList.remove("hidden"); }
 function closeSelector() { $("selectorModal").classList.add("hidden"); }
 
@@ -609,14 +609,13 @@ document.querySelectorAll(".project-btn").forEach(btn => {
 });
 $("switchBtn").addEventListener("click", openSelector);
 
-// ---- Helpers ----
 function setBar(id, pct) {
   $(id).style.width = Math.max(0, Math.min(100, pct)) + "%";
 }
 
 function badgeFor(val) {
-  if (val) return `<span class="badge on">ON</span>`;
-  return `<span class="badge off">OFF</span>`;
+  if (val) return '<span class="badge on">ON</span>';
+  return '<span class="badge off">OFF</span>';
 }
 
 function drawLineChart(canvasId, rows, series) {
@@ -665,7 +664,6 @@ function drawLineChart(canvasId, rows, series) {
   });
 }
 
-// ---- Polling ----
 async function poll() {
   if (!currentProject || polling) return;
   polling = true;
@@ -686,7 +684,6 @@ async function poll() {
         $("buzzer").innerHTML = badgeFor(d.buzzer);
         $("fan").innerHTML = badgeFor(d.fan);
 
-        // Servo gas valve status
         const cut = Number(d.gas_cut) || 0;
         $("valveStatus").textContent = cut ? "CLOSED" : "OPEN";
         $("valveStatus").style.color = cut ? "var(--good)" : "var(--warn)";
@@ -739,7 +736,6 @@ async function poll() {
   }
 }
 
-// ---- Gas valve buttons ----
 $("cutValveBtn").addEventListener("click", async () => {
   await fetch("/api/gas-cut", {
     method: "POST",
@@ -760,7 +756,6 @@ $("openValveBtn").addEventListener("click", async () => {
   poll();
 });
 
-// ---- Boot ----
 if (currentProject) {
   applyProject(currentProject);
 } else {
