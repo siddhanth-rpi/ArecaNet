@@ -12,14 +12,14 @@ export default {
         const project = (d.project || "areca").toString().toLowerCase();
         const ts = Date.now();
 
-        // ---------- LPG / Gas Safety project ----------
+        // ---------- LPG / Gas Safety ----------
         if (project === "lpg") {
           const alarm = Number(d.alarm) || 0;
 
           await env.DB.prepare(
             `INSERT INTO lpg_readings
-             (mq5, mq7, red_led, green_led, buzzer, fan, alarm, ts)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+             (mq5, mq7, red_led, green_led, buzzer, fan, alarm, temp, hum, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
             .bind(
               Number(d.mq5) || 0,
@@ -29,6 +29,8 @@ export default {
               Number(d.buzzer) || 0,
               Number(d.fan) || 0,
               alarm,
+              Number(d.temp) || 0,
+              Number(d.hum) || 0,
               ts
             )
             .run();
@@ -37,12 +39,15 @@ export default {
             `SELECT gas_cut FROM commands WHERE project = 'lpg'`
           ).first();
 
-          const gas_cut = cmd ? Number(cmd.gas_cut) : 0;
-
-          return json({ ok: true, project: "lpg", ts, gas_cut });
+          return json({
+            ok: true,
+            project: "lpg",
+            ts,
+            gas_cut: cmd ? Number(cmd.gas_cut) : 0,
+          });
         }
 
-        // ---------- Areca Irrigation project ----------
+        // ---------- Areca Irrigation ----------
         await env.DB.prepare(
           `INSERT INTO readings (s1, s2, s3, ldr, rain, temp, hum, ts, project)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -80,7 +85,7 @@ export default {
       try {
         if (project === "lpg") {
           const row = await env.DB.prepare(
-            `SELECT mq5, mq7, red_led, green_led, buzzer, fan, alarm, ts
+            `SELECT mq5, mq7, red_led, green_led, buzzer, fan, alarm, temp, hum, ts
              FROM lpg_readings ORDER BY id DESC LIMIT 1`
           ).first();
 
@@ -91,7 +96,7 @@ export default {
           return json({
             ...(row || {
               mq5: 0, mq7: 0, red_led: 0, green_led: 0,
-              buzzer: 0, fan: 0, alarm: 0, ts: 0,
+              buzzer: 0, fan: 0, alarm: 0, temp: 0, hum: 0, ts: 0,
             }),
             gas_cut: cmd ? Number(cmd.gas_cut) : 0,
           });
@@ -122,7 +127,7 @@ export default {
       try {
         if (project === "lpg") {
           const { results } = await env.DB.prepare(
-            `SELECT mq5, mq7, alarm, ts
+            `SELECT mq5, mq7, alarm, temp, hum, ts
              FROM lpg_readings ORDER BY id DESC LIMIT 30`
           ).all();
           return json((results || []).reverse());
@@ -141,7 +146,7 @@ export default {
     }
 
     // ============================================================
-    // POST /api/gas-cut — Manually cut LPG gas valve via servo
+    // POST /api/gas-cut
     // ============================================================
     if (url.pathname === "/api/gas-cut" && request.method === "POST") {
       if (!env.DB) return json({ ok: false, error: "D1 binding 'DB' missing" }, 500);
@@ -165,7 +170,7 @@ export default {
     }
 
     // ============================================================
-    // POST /api/pump — Future areca pump control
+    // POST /api/pump
     // ============================================================
     if (url.pathname === "/api/pump" && request.method === "POST") {
       if (!env.DB) return json({ ok: false, error: "D1 binding 'DB' missing" }, 500);
@@ -189,7 +194,7 @@ export default {
     }
 
     // ============================================================
-    // POST /api/push/register — Android FCM token registration
+    // POST /api/push/register
     // ============================================================
     if (url.pathname === "/api/push/register" && request.method === "POST") {
       if (!env.DB) return json({ ok: false, error: "D1 binding 'DB' missing" }, 500);
@@ -269,6 +274,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     --good: #34d399;
     --warn: #fbbf24;
     --bad: #f87171;
+    --orange: #fb923c;
   }
   * { box-sizing: border-box; }
   body {
@@ -358,7 +364,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     transition: width 0.3s ease;
   }
 
-  /* ===== IMMERSIVE SAFETY HEADER FOR LPG ===== */
+  /* ============ IMMERSIVE STATUS BANNER ============ */
   .safety-banner {
     border-radius: 14px;
     padding: 24px;
@@ -375,6 +381,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .safety-banner.warn {
     background: linear-gradient(135deg, #3a2c0a, #0b1120);
     border-color: rgba(251, 191, 36, 0.4);
+  }
+  .safety-banner.orange {
+    background: linear-gradient(135deg, #3a1e0a, #0b1120);
+    border-color: rgba(251, 146, 60, 0.4);
   }
   .safety-banner.critical {
     background: linear-gradient(135deg, #450a0a, #0b1120);
@@ -400,55 +410,21 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   }
   .safety-banner.safe .safety-title { color: var(--good); }
   .safety-banner.warn .safety-title { color: var(--warn); }
+  .safety-banner.orange .safety-title { color: var(--orange); }
   .safety-banner.critical .safety-title { color: var(--bad); }
 
   .safety-sub {
     color: var(--muted);
     font-size: 13px;
     margin-top: 6px;
+    max-width: 560px;
   }
 
-  /* Risk gauge */
-  .risk-box {
-    min-width: 260px;
-    flex: 1;
-  }
-  .risk-header {
-    display: flex;
-    justify-content: space-between;
-    font-size: 12px;
-    color: var(--muted);
-    margin-bottom: 8px;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-  }
-  .risk-track {
-    height: 12px;
-    background: var(--card-2);
-    border-radius: 999px;
-    overflow: hidden;
-    position: relative;
-  }
-  .risk-fill {
-    height: 100%;
-    width: 0%;
-    border-radius: 999px;
-    background: linear-gradient(90deg, #34d399, #fbbf24, #f87171);
-    transition: width 0.5s ease;
-  }
-  .risk-label {
-    margin-top: 8px;
-    font-size: 13px;
-    color: var(--muted);
-  }
-  .risk-label b { color: var(--text); }
-
-  /* Hardware action pills */
   .hw-strip {
     display: flex;
     gap: 10px;
     flex-wrap: wrap;
-    margin-top: 12px;
+    margin-top: 14px;
   }
   .hw-pill {
     display: flex;
@@ -483,7 +459,93 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     background: var(--bad);
     box-shadow: 0 0 8px var(--bad);
   }
+  .hw-pill.warn.on {
+    border-color: rgba(251, 191, 36, 0.45);
+    background: rgba(251, 191, 36, 0.12);
+  }
+  .hw-pill.warn.on .led {
+    background: var(--warn);
+    box-shadow: 0 0 8px var(--warn);
+  }
 
+  /* ============ RISK / MOISTURE METERS ============ */
+  .meter-box {
+    min-width: 260px;
+    flex: 1;
+  }
+  .meter-header {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 8px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+  }
+  .meter-track {
+    height: 12px;
+    background: var(--card-2);
+    border-radius: 999px;
+    overflow: hidden;
+    position: relative;
+  }
+  .meter-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #34d399, #fbbf24, #f87171);
+    transition: width 0.5s ease;
+  }
+  .meter-label {
+    margin-top: 8px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .meter-label b { color: var(--text); }
+
+  /* Depth stack for areca */
+  .depth-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 280px;
+    flex: 1;
+  }
+  .depth-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .depth-label {
+    font-size: 12px;
+    color: var(--muted);
+    width: 50px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .depth-track {
+    flex: 1;
+    height: 10px;
+    background: var(--card-2);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .depth-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    transition: width 0.4s ease;
+  }
+  .depth-val {
+    font-size: 13px;
+    width: 44px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+  }
+  .depth-row.deep .depth-label { color: var(--orange); font-weight: 700; }
+
+  /* ============ PANELS ============ */
   .panel {
     background: var(--card);
     border-radius: 12px;
@@ -496,6 +558,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     justify-content: space-between;
     align-items: center;
     margin-bottom: 12px;
+    flex-wrap: wrap;
+    gap: 10px;
   }
   .panel-title {
     font-size: 13px;
@@ -606,6 +670,18 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   }
   .valve-card.cut .valve-state { color: var(--good); }
   .valve-card.flowing .valve-state { color: var(--warn); }
+
+  .env-warn {
+    background: rgba(251, 146, 60, 0.12);
+    border: 1px solid rgba(251, 146, 60, 0.4);
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 20px;
+    font-size: 13px;
+    color: var(--orange);
+    display: none;
+  }
+  .env-warn.active { display: block; }
 </style>
 </head>
 <body>
@@ -616,11 +692,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <p>Which dashboard do you want to open?</p>
       <button class="project-btn" data-project="areca">
         ArecaNet Irrigation
-        <small>Soil moisture · DHT11 · LDR · Rain · Pump</small>
+        <small>3-depth soil moisture · DHT11 · LDR · Rain · Pump</small>
       </button>
       <button class="project-btn" data-project="lpg">
         GasGuard — LPG Safety
-        <small>MQ5 · MQ7 · Exhaust · Auto Valve Cut</small>
+        <small>MQ5 · MQ7 · DHT11 · Exhaust · Auto Valve Cut</small>
       </button>
     </div>
   </div>
@@ -638,23 +714,55 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
   <!-- ================= ARECA VIEW ================= -->
   <div id="arecaView">
+
+    <!-- Immersive Areca Status Banner -->
+    <div class="safety-banner safe" id="arecaBanner">
+      <div>
+        <div class="safety-state">Irrigation Status</div>
+        <div class="safety-title" id="arecaTitle">SOIL OPTIMAL</div>
+        <div class="safety-sub" id="arecaSub">Root zone moisture is sufficient. No irrigation needed.</div>
+        <div class="hw-strip">
+          <div class="hw-pill" id="pillDaylight"><span class="led"></span>Daylight</div>
+          <div class="hw-pill warn" id="pillRain"><span class="led"></span>Rain Detected</div>
+          <div class="hw-pill alarm" id="pillDry"><span class="led"></span>Deep Zone Dry</div>
+          <div class="hw-pill" id="pillPump"><span class="led"></span>Pump</div>
+        </div>
+      </div>
+
+      <div class="depth-stack">
+        <div class="depth-row">
+          <div class="depth-label">15 cm</div>
+          <div class="depth-track"><div class="depth-fill" id="d15" style="background:#22d3ee"></div></div>
+          <div class="depth-val" id="d15v">–</div>
+        </div>
+        <div class="depth-row">
+          <div class="depth-label">30 cm</div>
+          <div class="depth-track"><div class="depth-fill" id="d30" style="background:#34d399"></div></div>
+          <div class="depth-val" id="d30v">–</div>
+        </div>
+        <div class="depth-row deep">
+          <div class="depth-label">45 cm</div>
+          <div class="depth-track"><div class="depth-fill" id="d45" style="background:#fb923c"></div></div>
+          <div class="depth-val" id="d45v">–</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Weather strip -->
     <div class="grid">
-      <div class="card"><div class="label">Soil 15 cm</div><div class="value"><span id="s1">–</span><span class="unit">raw</span></div><div class="bar"><div id="s1bar"></div></div></div>
-      <div class="card"><div class="label">Soil 30 cm</div><div class="value"><span id="s2">–</span><span class="unit">raw</span></div><div class="bar"><div id="s2bar"></div></div></div>
-      <div class="card"><div class="label">Soil 45 cm</div><div class="value"><span id="s3">–</span><span class="unit">raw</span></div><div class="bar"><div id="s3bar"></div></div></div>
-      <div class="card"><div class="label">Light (LDR)</div><div class="value"><span id="ldr">–</span><span class="unit">raw</span></div><div class="bar"><div id="ldrbar"></div></div></div>
-      <div class="card"><div class="label">Rain Sensor</div><div class="value"><span id="rain">–</span><span class="unit">raw</span></div><div class="bar"><div id="rainbar"></div></div></div>
       <div class="card"><div class="label">Temperature</div><div class="value"><span id="temp">–</span><span class="unit">°C</span></div></div>
       <div class="card"><div class="label">Humidity</div><div class="value"><span id="hum">–</span><span class="unit">%</span></div></div>
+      <div class="card"><div class="label">Light (LDR)</div><div class="value"><span id="ldr">–</span><span class="unit">raw</span></div><div class="bar"><div id="ldrbar"></div></div></div>
+      <div class="card"><div class="label">Rain Sensor</div><div class="value"><span id="rain">–</span><span class="unit">raw</span></div><div class="bar"><div id="rainbar"></div></div></div>
     </div>
 
     <div class="panel">
       <div class="panel-header">
-        <div class="panel-title">Soil Moisture History</div>
+        <div class="panel-title">Soil Moisture History — 3 Depths</div>
         <div class="legend">
           <span><div class="swatch" style="background:#22d3ee"></div>15cm</span>
           <span><div class="swatch" style="background:#34d399"></div>30cm</span>
-          <span><div class="swatch" style="background:#fbbf24"></div>45cm</span>
+          <span><div class="swatch" style="background:#fb923c"></div>45cm</span>
         </div>
       </div>
       <canvas id="arecaChart" width="1200" height="180"></canvas>
@@ -664,10 +772,9 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   <!-- ================= LPG VIEW ================= -->
   <div id="lpgView" style="display:none;">
 
-    <!-- Immersive Safety Banner + Risk Factor -->
     <div class="safety-banner safe" id="safetyBanner">
       <div>
-        <div class="safety-state" id="safetyState">System Status</div>
+        <div class="safety-state">System Status</div>
         <div class="safety-title" id="safetyTitle">ALL CLEAR</div>
         <div class="safety-sub" id="safetySub">No combustible gas or CO detected in the monitored zone.</div>
         <div class="hw-strip">
@@ -678,23 +785,27 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         </div>
       </div>
 
-      <div class="risk-box">
-        <div class="risk-header">
+      <div class="meter-box">
+        <div class="meter-header">
           <span>Explosion / Leak Risk Factor</span>
           <span id="riskPct">0%</span>
         </div>
-        <div class="risk-track"><div class="risk-fill" id="riskFill"></div></div>
-        <div class="risk-label">Highest sensor: <b id="riskPeak">0</b> / 1023</div>
+        <div class="meter-track"><div class="meter-fill" id="riskFill"></div></div>
+        <div class="meter-label">Highest sensor: <b id="riskPeak">0</b> / 1023</div>
       </div>
     </div>
 
-    <!-- Sensor cards -->
+    <div class="env-warn" id="envWarn">
+      ⚠ High ambient temperature detected — LPG expands faster and risk rises. Ensure ventilation.
+    </div>
+
     <div class="grid">
       <div class="card"><div class="label">MQ-5 — LPG / Combustible</div><div class="value"><span id="mq5">–</span><span class="unit">raw</span></div><div class="bar"><div id="mq5bar"></div></div></div>
       <div class="card"><div class="label">MQ-7 — Carbon Monoxide</div><div class="value"><span id="mq7">–</span><span class="unit">raw</span></div><div class="bar"><div id="mq7bar"></div></div></div>
+      <div class="card"><div class="label">Temperature</div><div class="value"><span id="lpgTemp">–</span><span class="unit">°C</span></div></div>
+      <div class="card"><div class="label">Humidity</div><div class="value"><span id="lpgHum">–</span><span class="unit">%</span></div></div>
     </div>
 
-    <!-- Gas Valve status bar -->
     <div class="valve-card flowing" id="valveCard">
       <div>
         <div class="valve-title">Main LPG Supply Valve (Servo)</div>
@@ -716,235 +827,4 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     <div class="control">
       <div>
-        <div style="font-weight:600;margin-bottom:4px;">Emergency Valve Override</div>
-        <div style="font-size:13px;color:var(--muted);">Close or reopen the main LPG line manually from here</div>
-      </div>
-      <div style="display:flex;gap:10px;">
-        <button id="cutValveBtn" class="danger">CUT GAS</button>
-        <button id="openValveBtn" class="ok">RESET / OPEN</button>
-      </div>
-    </div>
-  </div>
-
-<script>
-const $ = id => document.getElementById(id);
-let currentProject = localStorage.getItem("arecanet_project") || "";
-let lastTs = 0;
-let polling = false;
-
-function openSelector() { $("selectorModal").classList.remove("hidden"); }
-function closeSelector() { $("selectorModal").classList.add("hidden"); }
-
-function applyProject(project) {
-  currentProject = project;
-  localStorage.setItem("arecanet_project", project);
-  lastTs = 0;
-  closeSelector();
-
-  if (project === "lpg") {
-    $("title").innerHTML = "Gas<span>Guard</span> Safety";
-    $("arecaView").style.display = "none";
-    $("lpgView").style.display = "block";
-  } else {
-    $("title").innerHTML = "Areca<span>Net</span> Irrigation";
-    $("arecaView").style.display = "block";
-    $("lpgView").style.display = "none";
-  }
-  poll();
-}
-
-document.querySelectorAll(".project-btn").forEach(btn => {
-  btn.addEventListener("click", () => applyProject(btn.dataset.project));
-});
-$("switchBtn").addEventListener("click", openSelector);
-
-function setBar(id, pct) {
-  $(id).style.width = Math.max(0, Math.min(100, pct)) + "%";
-}
-
-function setPill(id, on) {
-  $(id).classList.toggle("on", !!on);
-}
-
-function drawLineChart(canvasId, rows, series) {
-  const canvas = $(canvasId);
-  const ctx = canvas.getContext("2d");
-  const W = canvas.width, H = canvas.height;
-  ctx.clearRect(0, 0, W, H);
-
-  if (!rows || rows.length < 2) {
-    ctx.fillStyle = "#64748b";
-    ctx.font = "13px sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText("Not enough data yet — waiting for readings…", W / 2, H / 2);
-    return;
-  }
-
-  const padL = 36, padR = 12, padT = 12, padB = 20;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
-
-  ctx.strokeStyle = "#273449";
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= 4; i++) {
-    const y = padT + (plotH / 4) * i;
-    ctx.beginPath();
-    ctx.moveTo(padL, y);
-    ctx.lineTo(W - padR, y);
-    ctx.stroke();
-    ctx.fillStyle = "#64748b";
-    ctx.font = "10px sans-serif";
-    ctx.textAlign = "right";
-    ctx.fillText(String(1023 - Math.round((1023 / 4) * i)), padL - 6, y + 3);
-  }
-
-  series.forEach(s => {
-    ctx.beginPath();
-    ctx.strokeStyle = s.color;
-    ctx.lineWidth = 2;
-    rows.forEach((r, i) => {
-      const x = padL + (plotW / (rows.length - 1)) * i;
-      const y = padT + plotH - (Number(r[s.key]) / 1023) * plotH;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-  });
-}
-
-function renderLpgSafety(d) {
-  const peak = Math.max(Number(d.mq5) || 0, Number(d.mq7) || 0);
-  const riskPct = Math.min(100, Math.round((peak / 1023) * 100));
-
-  $("riskPct").textContent = riskPct + "%";
-  $("riskFill").style.width = riskPct + "%";
-  $("riskPeak").textContent = peak;
-
-  const banner = $("safetyBanner");
-  banner.classList.remove("safe", "warn", "critical");
-
-  let state = "ALL CLEAR";
-  let sub = "No combustible gas or CO detected in the monitored zone.";
-
-  if (Number(d.alarm) || riskPct >= 70) {
-    banner.classList.add("critical");
-    state = "GAS LEAK DETECTED";
-    sub = "Alarm active — exhaust running, main valve cutting.";
-  } else if (riskPct >= 35) {
-    banner.classList.add("warn");
-    state = "ELEVATED RISK";
-    sub = "Gas concentration rising. Monitoring closely.";
-  } else {
-    banner.classList.add("safe");
-  }
-
-  $("safetyTitle").textContent = state;
-  $("safetyState").textContent = "System Status";
-  $("safetySub").textContent = sub;
-
-  setPill("pillBuzzer", d.buzzer);
-  setPill("pillFan", d.fan);
-  setPill("pillRed", d.red_led);
-  setPill("pillGreen", d.green_led);
-
-  const cut = Number(d.gas_cut) || 0;
-  const valveCard = $("valveCard");
-  valveCard.classList.toggle("cut", cut === 1);
-  valveCard.classList.toggle("flowing", cut === 0);
-  $("valveState").textContent = cut ? "CUT" : "OPEN";
-  $("valveSub").textContent = cut
-    ? "Servo rotated 90° — supply line physically closed."
-    : "Valve open — gas flowing to appliances.";
-}
-
-async function poll() {
-  if (!currentProject || polling) return;
-  polling = true;
-  try {
-    const r = await fetch("/api/latest?project=" + currentProject);
-    const d = await r.json();
-
-    if (d.ts && d.ts !== lastTs) {
-      lastTs = d.ts;
-      const histRes = await fetch("/api/history?project=" + currentProject);
-      const hist = await histRes.json();
-
-      if (currentProject === "lpg") {
-        $("mq5").textContent = d.mq5;
-        $("mq7").textContent = d.mq7;
-
-        setBar("mq5bar", d.mq5 / 1023 * 100);
-        setBar("mq7bar", d.mq7 / 1023 * 100);
-
-        renderLpgSafety(d);
-
-        drawLineChart("lpgChart", hist, [
-          { key: "mq5", color: "#22d3ee" },
-          { key: "mq7", color: "#fbbf24" },
-        ]);
-      } else {
-        $("s1").textContent = d.s1;
-        $("s2").textContent = d.s2;
-        $("s3").textContent = d.s3;
-        $("ldr").textContent = d.ldr;
-        $("rain").textContent = d.rain;
-        $("temp").textContent = d.temp;
-        $("hum").textContent = d.hum;
-
-        setBar("s1bar", d.s1 / 1023 * 100);
-        setBar("s2bar", d.s2 / 1023 * 100);
-        setBar("s3bar", d.s3 / 1023 * 100);
-        setBar("ldrbar", d.ldr / 1023 * 100);
-        setBar("rainbar", d.rain / 1023 * 100);
-
-        drawLineChart("arecaChart", hist, [
-          { key: "s1", color: "#22d3ee" },
-          { key: "s2", color: "#34d399" },
-          { key: "s3", color: "#fbbf24" },
-        ]);
-      }
-    }
-
-    const age = d.ts ? (Date.now() - d.ts) / 1000 : 9999;
-    const dot = $("dot");
-    dot.className = "dot " + (age < 10 ? "live" : age < 60 ? "stale" : "dead");
-    $("statusText").textContent =
-      age < 10 ? "live" :
-      age < 60 ? "stale (" + Math.floor(age) + "s)" :
-      "no data";
-  } catch (e) {
-    $("statusText").textContent = "fetch error";
-  } finally {
-    polling = false;
-  }
-}
-
-$("cutValveBtn").addEventListener("click", async () => {
-  await fetch("/api/gas-cut", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ cut: 1 }),
-  });
-  lastTs = 0;
-  poll();
-});
-
-$("openValveBtn").addEventListener("click", async () => {
-  await fetch("/api/gas-cut", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ cut: 0 }),
-  });
-  lastTs = 0;
-  poll();
-});
-
-if (currentProject) {
-  applyProject(currentProject);
-} else {
-  openSelector();
-}
-setInterval(poll, 1000);
-</script>
-</body>
-</html>`;
+       
