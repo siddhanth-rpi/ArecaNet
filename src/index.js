@@ -483,46 +483,85 @@ export default {
         const systemPrompt = `You are an expert Arduino/ESP8266 firmware engineer.
 Generate a complete, compilable Arduino sketch (.ino) for an ESP8266 board (Wemos D1 R2).
 
-The device will:
-1. Connect to WiFi using the credentials stored in EEPROM (first-boot wizard if no networks saved)
-2. Use EEPROM to persist: WiFi networks (up to 4), device pairing state, device ID
-3. Register with the Worker at boot: POST /api/device/register
-4. Fetch its sensor config from the Worker at boot: GET /api/device/config?device_id=<id>
-5. Every 2 seconds: read all configured sensors and POST to /api/report/generic with payload:
-   {"device_id":"...","ip":"...","wifi_ssid":"...","ping_ms":<round-trip-ms>,"public_ip":"...","sensors":[{"type":"soil_probe","label":"Deep","value":512},{"type":"dht11","label":"Ambient","value":29.2,"raw":{"temp":29.2,"hum":64.0}}]}
-6. Poll for commands: GET /api/device/commands?device_id=<id>, execute them, POST result to /api/device/command-result
-7. Handle reboot safely: post result BEFORE calling ESP.restart()
+WORKER_BASE = "https://arecanet.msiddhanthjain.workers.dev"
 
-Sensor types the firmware must support:
-- soil_probe (analog, A0): analogRead(pin)
-- dht11 / dht22 (digital, D4): DHT library, sends two readings (temp + hum) as raw {temp, hum}
-- ldr (analog, A0): analogRead(pin)
-- rain_analog (analog, A0): analogRead(pin)
-- rain_digital (digital, D3): digitalRead(pin) ? 1023 : 0
-- mq5 / mq7 / mq2 (analog, A0): analogRead(pin)
-- relay (control, D8): state from command {"relay":"on"/"off"}; report 0 or 1
-- servo (control, D2): angle 0-90-180 from command; report angle
-- buzzer (control, D7): 0/1
-- led_red / led_green (control, D5/D6): 0/1
-- gps (serial, D5/D6): NEO-6M via TinyGPSPlus; sends lat/lon as separate payload fields
+## Endpoints (exact)
+- POST  /api/device/register     body: {"device_id":"...","project":"areca|"lpg","ip":"..."}    returns: {"ok":true,"pair_code":"XXXXXX","claimed":false,"device_token":"...","role":"parent","parent_id":""}
+- GET   /api/device/config?device_id=<id>    returns: {"ok":true,"project":"areca","role":"parent","parent_id":"","claimed":true,"sensors":[{"id":1,"sensor_type":"soil_probe","label":"Deep","pin":"A0","config":""},...]}
+- POST  /api/report/generic      body: {"device_id":"...","ip":"...","wifi_ssid":"...","ping_ms":42,"public_ip":"...","sensors":[{"type":"soil_probe","label":"Deep","value":512},{"type":"dht11","label":"Ambient","value":29.2,"raw":{"temp":29.2,"hum":64.0}}]}    returns: {"ok":true,"ts":...,"commands":{"pump":0}} or {"ok":true,"ts":...,"commands":{"gas_cut":0}}
+- GET   /api/device/commands?device_id=<id>    returns: {"ok":true,"commands":[{"id":123,"command":"reboot","args":""}]}
+- POST  /api/device/command-result    body: {"id":123,"status":"done","result":"..."}   returns: {"ok":true}
+- POST  /api/device/log    body: {"device_id":"...","line":"..."}
 
-Connection type: ${connection}
-Device type: ${deviceType}
-Device ID: ${deviceId}
-Configured sensors (${sensorList.length}):
+## Device
+- device_id: ${deviceId}   (already known — hardcode as String DEVICE_ID)
+- device_type: ${deviceType}   (project sent to Worker: "areca" or "lpg")
+- connection: ${connection}   (wifi | cellular | satellite | radio)
+- sensors configured (${sensorList.length}):
 ${sensorList.map(s => `  - type=${s.sensor_type} label="${s.label}" pin=${s.pin || "auto"} config=${s.config || ""}`).join("\n")}
 
-Rules:
-- Output ONLY the complete .ino file. No markdown fences, no explanation before or after.
-- Use #include <ESP8266WiFi.h>, <ESP8266HTTPClient.h>, <WiFiClientSecure.h>, <EEPROM.h>
-- Include DHT.h, Wire.h, LiquidCrystal_I2C.h, Servo.h, TinyGPSPlus.h only if needed
-- Define DEVICE_ID as a String, initialized from EEPROM (generate 6-char ID like "AG-XXXXXX" on first boot, store at offset 300)
-- WiFi wizard via Serial Monitor: /register, /switch, /list, /pair, /ping, /status, /reboot, /clear, /help
-- No LCD required — optional
-- Commands: "reboot", "status", "ping", "pair", "list", "wifi-scan", "relay on/off", "servo N"
-- Reboot safely: post command-result BEFORE ESP.restart()
-- For connection=cellular/satellite/radio: use the appropriate modem library (TinyGSM for cellular) — but for now assume WiFi is available
-- Keep the code under 500 lines, compile-clean for ESP8266 Arduino Core 3.1.2`;
+## Sensor driver reference — read and format value per type
+- soil_probe (analog)    → analogRead(pin)  → value: 0..1023
+- ldr (analog)           → analogRead(pin)  → value: 0..1023
+- rain_analog (analog)   → analogRead(pin)  → value: 0..1023
+- mq5/mq7/mq2 (analog)   → analogRead(pin)  → value: 0..1023
+- dht11/dht22 (digital)  → dht.readTemperature()/readHumidity() → value = temp, raw = {"temp":T,"hum":H}
+- rain_digital (digital) → digitalRead(pin) ? 1023 : 0
+- relay (control)        → value = pump/gas_cut state from Worker response (0/1); GPIO pin output
+- servo (control)        → value = angle (0..180); command "servo N" sets angle
+- buzzer (control)       → value = 0/1
+- led_red / led_green    → value = 0/1
+- gps (serial, D5/D6)    → TinyGPSPlus via SoftwareSerial; send as two extra top-level fields in the payload: "lat":12.914,"lon":74.856
+
+## EEPROM layout (use these exact offsets)
+- 0        : EEPROM_MAGIC (0xA5)
+- 1        : netCount (uint8)
+- 2..201   : Network networks[4] — struct Network { char ssid[32]; char pass[64]; } (50 bytes each)
+- 300..331 : DEVICE_ID string (32 bytes, null-terminated)
+- 202      : claimed flag (0/1)
+- 203..234 : pairCode string (32 bytes)
+- 235..266 : deviceToken string (32 bytes)
+
+## Required sketch structure
+1. setup()
+   - Serial.begin(115200)
+   - EEPROM.begin(512)
+   - Load networks; if first boot (magic missing), write magic + generate 6-char device ID at offset 300
+   - WiFi connect with 15s timeout, setPhyMode(WIFI_PHY_MODE_11G), setSleepMode(WIFI_NONE_SLEEP)
+   - If no networks saved: ask for SSID + pass via Serial, save to EEPROM
+   - POST /api/device/register  → store pair_code, device_token
+   - GET  /api/device/config    → load sensors[] into RAM
+   - Print pair code to Serial if not claimed
+2. loop()
+   - pollSerial(): commands /register, /switch, /list, /pair, /ping, /status, /reboot, /clear, /help
+   - every 2000ms: readSensors() → build sensors[] → POST /api/report/generic with ping_ms = round-trip ms
+   - parse response.commands → drive relay/servo
+   - every 2000ms: GET /api/device/commands → for each: execute → POST /api/device/command-result
+   - reboot command: POST result FIRST, THEN ESP.restart()
+
+## Sensor read rule
+The sketch must handle sensors dynamically — for each entry in the fetched sensors[] array, switch on sensor_type:
+  if      (type == "soil_probe")   { v = analogRead(pinNum); addSensor(type,label,v,null); }
+  else if (type == "dht11" || type == "dht22") { float t=dht.readTemperature(), h=dht.readHumidity(); if(!isnan(t)&&!isnan(h)) addSensor(type,label,t,{"temp":t,"hum":h}); }
+  else if (type == "relay")        { addSensor(type,label, digitalRead(pinNum)?1:0, null); }
+  ...etc
+
+Pin parsing: accept "A0"→A0, "D4"→4, "4"→4. Store pin as a numeric GPIO.
+
+## Rules — strict
+- Output ONLY the complete .ino file. NO markdown fences, NO explanation text before or after.
+- Must include: #include <ESP8266WiFi.h>, <ESP8266HTTPClient.h>, <WiFiClientSecure.h>, <EEPROM.h>
+- Conditionally include: <DHT.h> if any dht sensor; <Wire.h> + <LiquidCrystal_I2C.h> if LCD; <Servo.h> if any servo; <TinyGPSPlus.h> + <SoftwareSerial.h> if gps
+- Use WiFiClientSecure with client.setInsecure()
+- Commands to support: "reboot", "status", "ping", "pair", "list", "wifi-scan", "relay on", "relay off", "servo N", "pump 1", "pump 0", "gas_cut 1", "gas_cut 0"
+- DHT: guard with isnan(); skip the sensor reading on NaN instead of sending junk
+- GPS: SoftwareSerial(D5, D6) — D5=RX, D6=TX; TinyGPSPlus gps.encode(nano.read()) each loop; include lat/lon in payload only when valid
+- ping_ms: measure via millis() around the POST call
+- public_ip: implement STUN via WiFiUDP against stun.l.google.com:19302 (parse XOR-MAPPED-ADDRESS) — optional but preferred
+- relay/servo commands arrive BOTH via /api/device/commands (web) AND as `commands` field in /api/report/generic response — handle both
+- If connection == "cellular": note in comments that TinyGSM would replace WiFiClient; keep WiFi path working anyway so the sketch compiles today
+- Max ~500 lines. Must compile on ESP8266 Arduino Core 3.1.2 with only the libraries listed above.
+- Start the file with a comment header: /* Generated by ArecaNet AI · device=${deviceId} · ${deviceType} · ${connection} */`;
 
         const userPrompt = `Generate the complete .ino firmware for this device.`;
 
