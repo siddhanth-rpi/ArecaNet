@@ -1,5 +1,5 @@
 // ============================================================
-// ArecaNet / GasGuard Worker — old UI restored
+// ArecaNet / GasGuard Worker — unified firmware + web GUI serial
 // ============================================================
 
 export default {
@@ -23,26 +23,27 @@ export default {
       return json({ ok: true, ts: Date.now() });
     }
 
-    // ---------- ADMIN BOOTSTRAP ----------
+    // ============================================================
+    // ADMIN BOOTSTRAP
+    // ============================================================
     if (path === "/api/admin/setup" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
         const { username, password } = await request.json();
         if (!username || !password) return json({ ok: false, error: "missing fields" }, 400);
-        const existing = await env.DB.prepare(
-          `SELECT id FROM users WHERE username = ?`
-        ).bind(username).first();
+        const existing = await env.DB.prepare(`SELECT id FROM users WHERE username = ?`).bind(username).first();
         if (existing) return json({ ok: false, error: "user already exists" }, 409);
         const hash = await hashPassword(password);
         await env.DB.prepare(
-          `INSERT INTO users (username, password_hash, is_admin, created_at)
-           VALUES (?, ?, 1, ?)`
+          `INSERT INTO users (username, password_hash, is_admin, created_at) VALUES (?, ?, 1, ?)`
         ).bind(username, hash, Date.now()).run();
         return json({ ok: true, username, is_admin: 1 });
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- SIGNUP ----------
+    // ============================================================
+    // AUTH
+    // ============================================================
     if (path === "/api/auth/signup" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
@@ -56,9 +57,7 @@ export default {
         await env.DB.prepare(
           `INSERT INTO users (username, password_hash, is_admin, created_at) VALUES (?, ?, 0, ?)`
         ).bind(username, hash, Date.now()).run();
-        const user = await env.DB.prepare(
-          `SELECT id, username, is_admin FROM users WHERE username = ?`
-        ).bind(username).first();
+        const user = await env.DB.prepare(`SELECT id, username, is_admin FROM users WHERE username = ?`).bind(username).first();
         const token = randomHex(32);
         const now = Date.now();
         await env.DB.prepare(
@@ -68,7 +67,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- LOGIN ----------
     if (path === "/api/auth/login" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
@@ -89,7 +87,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- LOGOUT ----------
     if (path === "/api/auth/logout" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
@@ -99,7 +96,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- ME ----------
     if (path === "/api/auth/me" && method === "GET") {
       const u = await currentUser(request, env);
       if (!u) return json({ ok: false, error: "unauthorized" }, 401);
@@ -110,11 +106,13 @@ export default {
       });
     }
 
-    // ---------- DEVICE REGISTER ----------
+    // ============================================================
+    // DEVICE REGISTER
+    // ============================================================
     if (path === "/api/device/register" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
-        const { device_id, project, ip } = await request.json();
+        const { device_id, project, ip, wifi_ssid } = await request.json();
         if (!device_id || !project) return json({ ok: false, error: "missing fields" }, 400);
         const now = Date.now();
         let row = await env.DB.prepare(`SELECT * FROM devices WHERE device_id = ?`).bind(device_id).first();
@@ -122,19 +120,30 @@ export default {
           const code = generatePairCode();
           const token = randomHex(24);
           await env.DB.prepare(
-            `INSERT INTO devices (device_id, project, pair_code, claimed, device_token, ip_address, last_seen, created_at)
-             VALUES (?, ?, ?, 0, ?, ?, ?, ?)`
-          ).bind(device_id, project, code, token, ip || "", now, now).run();
-          return json({ ok: true, pair_code: code, claimed: false, device_token: token });
+            `INSERT INTO devices (device_id, project, pair_code, claimed, device_token, ip_address, wifi_ssid, last_seen, created_at, role, parent_id)
+             VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, 'parent', '')`
+          ).bind(device_id, project, code, token, ip || "", wifi_ssid || "", now, now).run();
+          row = { pair_code: code, claimed: 0, device_token: token, role: 'parent', parent_id: '' };
+        } else {
+          await env.DB.prepare(
+            `UPDATE devices SET ip_address = ?, wifi_ssid = ?, last_seen = ? WHERE id = ?`
+          ).bind(ip || row.ip_address, wifi_ssid || row.wifi_ssid || "", now, row.id).run();
         }
-        await env.DB.prepare(
-          `UPDATE devices SET ip_address = ?, last_seen = ? WHERE id = ?`
-        ).bind(ip || row.ip_address, now, row.id).run();
-        return json({ ok: true, pair_code: row.pair_code, claimed: !!row.claimed, device_token: row.device_token });
+
+        return json({
+          ok: true,
+          pair_code: row.pair_code,
+          claimed: !!row.claimed,
+          device_token: row.device_token,
+          role: row.role || "parent",
+          parent_id: row.parent_id || "",
+        });
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- DEVICE CLAIM ----------
+    // ============================================================
+    // DEVICE CLAIM
+    // ============================================================
     if (path === "/api/device/claim" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
@@ -154,7 +163,9 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- DEVICES LIST ----------
+    // ============================================================
+    // DEVICES LIST
+    // ============================================================
     if (path === "/api/devices" && method === "GET") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
@@ -164,13 +175,15 @@ export default {
         if (u.is_admin) {
           const r = await env.DB.prepare(
             `SELECT d.id, d.device_id, d.project, d.claimed, d.ip_address, d.last_seen,
-                    d.created_at, d.lat, d.lon, u.username AS owner
+                    d.created_at, d.lat, d.lon, d.role, d.parent_id, d.wifi_ssid,
+                    u.username AS owner
              FROM devices d LEFT JOIN users u ON d.owner_id = u.id ORDER BY d.id DESC`
           ).all();
           rows = r.results || [];
         } else {
           const r = await env.DB.prepare(
-            `SELECT id, device_id, project, claimed, ip_address, last_seen, created_at, lat, lon
+            `SELECT id, device_id, project, claimed, ip_address, last_seen, created_at,
+                    lat, lon, role, parent_id, wifi_ssid
              FROM devices WHERE owner_id = ? ORDER BY id DESC`
           ).bind(u.id).all();
           rows = r.results || [];
@@ -179,7 +192,182 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
-    // ---------- REVERSE GEOCODE ----------
+    // ============================================================
+    // DEVICE ROLE / PARENT (webpage only)
+    // ============================================================
+    if (path === "/api/device/role" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const { device_id, role, parent_id } = await request.json();
+        if (!device_id || !role) return json({ ok: false, error: "missing fields" }, 400);
+        if (role !== "parent" && role !== "child") return json({ ok: false, error: "bad role" }, 400);
+
+        const row = await env.DB.prepare(
+          `SELECT id, owner_id FROM devices WHERE device_id = ?`
+        ).bind(device_id).first();
+        if (!row) return json({ ok: false, error: "device not found" }, 404);
+        if (!u.is_admin && row.owner_id !== u.id) return json({ ok: false, error: "forbidden" }, 403);
+
+        await env.DB.prepare(
+          `UPDATE devices SET role = ?, parent_id = ?, config_version = config_version + 1 WHERE device_id = ?`
+        ).bind(role, role === "child" ? (parent_id || "") : "", device_id).run();
+
+        return json({ ok: true, device_id, role, parent_id: parent_id || "" });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    // ============================================================
+    // DEVICE CONFIG (ESP polls this)
+    // ============================================================
+    if (path === "/api/device/config" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const deviceId = url.searchParams.get("device_id") || "";
+      if (!deviceId) return json({ ok: false, error: "missing device_id" }, 400);
+      try {
+        const row = await env.DB.prepare(
+          `SELECT device_id, project, role, parent_id, claimed, config_version
+           FROM devices WHERE device_id = ?`
+        ).bind(deviceId).first();
+        if (!row) return json({ ok: false, error: "not registered" }, 404);
+        return json({ ok: true, ...row });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    // ============================================================
+    // DEVICE COMMANDS — enqueue from webpage
+    // ============================================================
+    if (path === "/api/device/command" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const { device_id, command, args } = await request.json();
+        if (!device_id || !command) return json({ ok: false, error: "missing fields" }, 400);
+        await env.DB.prepare(
+          `INSERT INTO device_commands (device_id, command, args, status, created_at)
+           VALUES (?, ?, ?, 'pending', ?)`
+        ).bind(device_id, command, args || "", Date.now()).run();
+        return json({ ok: true });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    // ============================================================
+    // DEVICE COMMANDS — board polls for pending
+    // ============================================================
+    if (path === "/api/device/commands" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const deviceId = url.searchParams.get("device_id") || "";
+      if (!deviceId) return json({ ok: false, error: "missing device_id" }, 400);
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT id, command, args, created_at
+           FROM device_commands
+           WHERE device_id = ? AND status = 'pending'
+           ORDER BY id ASC LIMIT 5`
+        ).bind(deviceId).all();
+        return json({ ok: true, commands: results || [] });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    // ============================================================
+    // DEVICE COMMANDS — board posts result
+    // ============================================================
+    if (path === "/api/device/command-result" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      try {
+        const { id, result, status } = await request.json();
+        if (!id) return json({ ok: false, error: "missing id" }, 400);
+        await env.DB.prepare(
+          `UPDATE device_commands SET status = ?, result = ?, executed_at = ? WHERE id = ?`
+        ).bind(status || "done", result || "", Date.now(), id).run();
+        return json({ ok: true });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    // ============================================================
+    // DEVICE COMMANDS — webpage reads history + results
+    // ============================================================
+    if (path === "/api/device/command-history" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      const deviceId = url.searchParams.get("device_id") || "";
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT id, command, args, status, result, created_at, executed_at
+           FROM device_commands WHERE device_id = ? ORDER BY id DESC LIMIT 40`
+        ).bind(deviceId).all();
+        return json({ ok: true, history: results || [] });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    // ============================================================
+    // DEVICE LOGS — board posts, webpage reads
+    // ============================================================
+    if (path === "/api/device/log" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      try {
+        const { device_id, line } = await request.json();
+        if (!device_id || !line) return json({ ok: false, error: "missing fields" }, 400);
+        await env.DB.prepare(
+          `INSERT INTO device_logs (device_id, line, ts) VALUES (?, ?, ?)`
+        ).bind(device_id, String(line).slice(0, 500), Date.now()).run();
+        return json({ ok: true });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    if (path === "/api/device/logs" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      const deviceId = url.searchParams.get("device_id") || "";
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT id, line, ts FROM device_logs WHERE device_id = ? ORDER BY id DESC LIMIT 100`
+        ).bind(deviceId).all();
+        return json({ ok: true, logs: (results || []).reverse() });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    // ============================================================
+    // CHILDREN — list + latest readings
+    // ============================================================
+    if (path === "/api/children" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      const parentId = url.searchParams.get("parent_id") || "";
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT device_id, parent_id, last_seen, ip_address, wifi_ssid
+           FROM devices WHERE role = 'child' AND parent_id = ? ORDER BY id DESC`
+        ).bind(parentId).all();
+        return json({ ok: true, children: results || [] });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    if (path === "/api/child-readings" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      const parentId = url.searchParams.get("parent_id") || "";
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT c.device_id, c.parent_id, c.s1, c.s2, c.s3, c.ldr, c.rain, c.temp, c.hum, c.ts
+           FROM child_readings c
+           WHERE c.parent_id = ?
+           AND c.id IN (SELECT MAX(id) FROM child_readings WHERE parent_id = ? GROUP BY device_id)
+           ORDER BY c.device_id`
+        ).bind(parentId, parentId).all();
+        return json({ ok: true, readings: results || [] });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    // ============================================================
+    // REVERSE GEOCODE
+    // ============================================================
     if (path === "/api/reverse-geocode" && method === "GET") {
       const lat = url.searchParams.get("lat");
       const lon = url.searchParams.get("lon");
@@ -198,13 +386,14 @@ export default {
           country_code: g.countryCode || "",
           state: g.principalSubdivision || "",
           city: g.city || g.locality || "",
-          lat: Number(lat),
-          lon: Number(lon),
+          lat: Number(lat), lon: Number(lon),
         });
       } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
-    // ---------- DEMO ----------
+    // ============================================================
+    // DEMO
+    // ============================================================
     if (path === "/api/demo" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
@@ -228,7 +417,9 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- REPORT ----------
+    // ============================================================
+    // REPORT
+    // ============================================================
     if (path === "/api/report" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
@@ -250,8 +441,8 @@ export default {
 
           if (d.device_id) {
             await env.DB.prepare(
-              `UPDATE devices SET last_seen = ?, ip_address = ? WHERE device_id = ?`
-            ).bind(ts, d.ip || "", d.device_id).run();
+              `UPDATE devices SET last_seen = ?, ip_address = ?, wifi_ssid = COALESCE(?, wifi_ssid) WHERE device_id = ?`
+            ).bind(ts, d.ip || "", d.wifi_ssid || "", d.device_id).run();
             if (d.lat && d.lon) {
               await env.DB.prepare(
                 `UPDATE devices SET lat = ?, lon = ? WHERE device_id = ?`
@@ -262,6 +453,46 @@ export default {
           return json({ ok: true, project: "lpg", ts, gas_cut: cmd ? Number(cmd.gas_cut) : 0 });
         }
 
+        // ----- Areca: child vs parent determined by D1 role -----
+        let role = "parent";
+        let parentId = d.parent_id || "";
+        if (d.device_id) {
+          const dev = await env.DB.prepare(
+            `SELECT role, parent_id FROM devices WHERE device_id = ?`
+          ).bind(d.device_id).first();
+          if (dev) {
+            role = dev.role || "parent";
+            if (role === "child") parentId = parentId || dev.parent_id || "";
+          }
+        }
+
+        if (role === "child") {
+          await env.DB.prepare(
+            `INSERT INTO child_readings
+             (device_id, parent_id, s1, s2, s3, ldr, rain, temp, hum, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).bind(
+            d.device_id || "", parentId,
+            Number(d.s1) || 0, Number(d.s2) || 0, Number(d.s3) || 0,
+            Number(d.ldr) || 0, Number(d.rain) || 0,
+            Number(d.temp) || 0, Number(d.hum) || 0, ts
+          ).run();
+
+          if (d.device_id) {
+            await env.DB.prepare(
+              `UPDATE devices SET last_seen = ?, ip_address = ?, wifi_ssid = COALESCE(?, wifi_ssid) WHERE device_id = ?`
+            ).bind(ts, d.ip || "", d.wifi_ssid || "", d.device_id).run();
+            if (d.lat && d.lon) {
+              await env.DB.prepare(
+                `UPDATE devices SET lat = ?, lon = ? WHERE device_id = ?`
+              ).bind(Number(d.lat), Number(d.lon), d.device_id).run();
+            }
+          }
+
+          return json({ ok: true, project: "areca", role: "child", ts });
+        }
+
+        // Parent areca
         await env.DB.prepare(
           `INSERT INTO readings (s1, s2, s3, ldr, rain, temp, hum, ts, project)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -273,8 +504,8 @@ export default {
 
         if (d.device_id) {
           await env.DB.prepare(
-            `UPDATE devices SET last_seen = ?, ip_address = ? WHERE device_id = ?`
-          ).bind(ts, d.ip || "", d.device_id).run();
+            `UPDATE devices SET last_seen = ?, ip_address = ?, wifi_ssid = COALESCE(?, wifi_ssid) WHERE device_id = ?`
+          ).bind(ts, d.ip || "", d.wifi_ssid || "", d.device_id).run();
           if (d.lat && d.lon) {
             await env.DB.prepare(
               `UPDATE devices SET lat = ?, lon = ? WHERE device_id = ?`
@@ -282,11 +513,13 @@ export default {
           }
         }
         const cmd = await env.DB.prepare(`SELECT pump FROM commands WHERE project = 'areca'`).first();
-        return json({ ok: true, project: "areca", ts, pump: cmd ? cmd.pump : 0 });
+        return json({ ok: true, project: "areca", role: "parent", ts, pump: cmd ? cmd.pump : 0 });
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- LATEST ----------
+    // ============================================================
+    // LATEST / HISTORY
+    // ============================================================
     if (path === "/api/latest" && method === "GET") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const project = (url.searchParams.get("project") || "areca").toLowerCase();
@@ -294,7 +527,6 @@ export default {
         if (project === "lpg") {
           const cmd = await env.DB.prepare(`SELECT gas_cut FROM commands WHERE project = 'lpg'`).first();
           const gas_cut = cmd ? Number(cmd.gas_cut) : 0;
-
           const u = await currentUser(request, env);
           if (u && u.demo_lpg) {
             return json({
@@ -311,7 +543,6 @@ export default {
             gas_cut, demo: 0,
           });
         }
-
         const row = await env.DB.prepare(
           `SELECT s1, s2, s3, ldr, rain, temp, hum, ts
            FROM readings WHERE project = 'areca' OR project IS NULL
@@ -325,7 +556,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
-    // ---------- HISTORY ----------
     if (path === "/api/history" && method === "GET") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const project = (url.searchParams.get("project") || "areca").toLowerCase();
@@ -345,7 +575,9 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
-    // ---------- GAS CUT ----------
+    // ============================================================
+    // GAS CUT / PUMP
+    // ============================================================
     if (path === "/api/gas-cut" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
@@ -362,7 +594,6 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- PUMP ----------
     if (path === "/api/pump" && method === "POST") {
       if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       const u = await currentUser(request, env);
@@ -459,7 +690,7 @@ async function currentUser(request, env) {
 }
 
 // ============================================================
-// DASHBOARD_HTML — original dark slate UI
+// DASHBOARD_HTML — includes separate Devices tab + web serial GUI
 // ============================================================
 const DASHBOARD_HTML = [
   '<!DOCTYPE html>',
@@ -541,7 +772,7 @@ const DASHBOARD_HTML = [
   '  .modal { background:var(--card); border:1px solid var(--card-2); border-radius:16px; padding:28px; max-width:460px; width:90%; }',
   '  .modal h2 { margin:0 0 8px; font-size:20px; }',
   '  .modal p { color:var(--muted); font-size:14px; margin:0 0 20px; }',
-  '  .modal input { width:100%; padding:12px; background:var(--card-2); border:1px solid var(--card-2); border-radius:8px; color:var(--text); font-size:14px; margin-bottom:10px; }',
+  '  .modal input, .modal select { width:100%; padding:12px; background:var(--card-2); border:1px solid var(--card-2); border-radius:8px; color:var(--text); font-size:14px; margin-bottom:10px; }',
   '  .project-btn { display:block; width:100%; text-align:left; padding:16px; margin-bottom:10px; background:var(--card-2); color:var(--text); border:1px solid transparent; border-radius:10px; cursor:pointer; font-size:15px; font-weight:600; }',
   '  .project-btn:hover { border-color:var(--accent); }',
   '  .project-btn small { display:block; font-weight:400; color:var(--muted); font-size:12px; margin-top:4px; }',
@@ -562,15 +793,30 @@ const DASHBOARD_HTML = [
   '  .auth-tab { flex:1; padding:10px; text-align:center; border-radius:8px; background:var(--card-2); color:var(--muted); cursor:pointer; font-weight:600; font-size:14px; border:1px solid transparent; }',
   '  .auth-tab.active { color:var(--text); border-color:var(--accent); }',
   '  .device-list { background:var(--card); border:1px solid var(--card-2); border-radius:12px; padding:18px; margin-bottom:16px; }',
-  '  .device-row { display:flex; justify-content:space-between; align-items:center; padding:10px 0; border-bottom:1px solid var(--card-2); font-size:14px; gap:12px; flex-wrap:wrap; }',
+  '  .device-row { display:flex; justify-content:space-between; align-items:flex-start; padding:14px 0; border-bottom:1px solid var(--card-2); font-size:14px; gap:12px; flex-wrap:wrap; }',
   '  .device-row:last-child { border-bottom:none; }',
   '  .device-meta { color:var(--muted); font-size:12px; }',
   '  .muted { color:var(--muted); font-size:12px; }',
   '  .hidden { display:none; }',
+  '  .tab-bar { display:flex; gap:8px; margin-bottom:16px; }',
+  '  .tab-btn { padding:8px 16px; border-radius:8px; background:var(--card); color:var(--muted); border:1px solid var(--card-2); cursor:pointer; font-weight:600; font-size:13px; }',
+  '  .tab-btn.active { color:var(--text); border-color:var(--accent); background:var(--card-2); }',
+  '  .device-card { background:var(--card); border:1px solid var(--card-2); border-radius:12px; padding:16px; margin-bottom:12px; }',
+  '  .device-card h3 { margin:0 0 4px; font-size:16px; }',
+  '  .device-kv { display:grid; grid-template-columns:110px 1fr; gap:4px 10px; font-size:12px; color:var(--muted); margin-top:8px; }',
+  '  .device-kv b { color:var(--text); font-weight:600; }',
+  '  .serial-console { background:#000; border:1px solid var(--card-2); border-radius:8px; padding:12px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:#34d399; max-height:260px; overflow-y:auto; white-space:pre-wrap; word-break:break-all; }',
+  '  .serial-input-row { display:flex; gap:8px; margin-top:10px; }',
+  '  .serial-input-row input { flex:1; padding:10px; background:#000; border:1px solid var(--card-2); border-radius:8px; color:#34d399; font-family:ui-monospace,monospace; font-size:12px; }',
+  '  .cmd-quick { display:flex; gap:6px; flex-wrap:wrap; margin-top:10px; }',
+  '  .cmd-quick button { padding:6px 12px; font-size:12px; background:var(--card-2); color:var(--text); border:1px solid var(--card-2); border-radius:6px; cursor:pointer; }',
+  '  .cmd-quick button:hover { border-color:var(--accent); }',
+  '  .cmd-result { background:var(--card-2); padding:6px 10px; border-radius:6px; font-size:11px; color:var(--muted); margin-top:4px; font-family:ui-monospace,monospace; }',
   '</style>',
   '</head>',
   '<body>',
 
+  // Project selector modal
   '<div class="modal-backdrop hidden" id="selectorModal">',
   '  <div class="modal">',
   '    <h2>Choose Project</h2>',
@@ -580,6 +826,7 @@ const DASHBOARD_HTML = [
   '  </div>',
   '</div>',
 
+  // Pair modal
   '<div class="modal-backdrop hidden" id="pairModal">',
   '  <div class="modal">',
   '    <h2>Add Device</h2>',
@@ -590,6 +837,24 @@ const DASHBOARD_HTML = [
   '  </div>',
   '</div>',
 
+  // Role modal
+  '<div class="modal-backdrop hidden" id="roleModal">',
+  '  <div class="modal">',
+  '    <h2>Edit Device Role</h2>',
+  '    <p id="roleDeviceName" class="muted"></p>',
+  '    <label class="muted" style="display:block;margin-bottom:4px;">Role</label>',
+  '    <select id="roleSelect">',
+  '      <option value="parent">Parent</option>',
+  '      <option value="child">Child</option>',
+  '    </select>',
+  '    <label class="muted" style="display:block;margin-bottom:4px;">Parent device_id (for child)</label>',
+  '    <input id="roleParent" placeholder="e.g. arecanet-siddhanth-01">',
+  '    <button id="roleSaveBtn" class="ok">Save Role</button>',
+  '    <button id="roleCancelBtn" class="ghost" style="margin-left:8px;">Cancel</button>',
+  '  </div>',
+  '</div>',
+
+  // Auth panel
   '<div class="auth-panel" id="authPanel">',
   '  <h2>ArecaNet / GasGuard</h2>',
   '  <div class="auth-tabs">',
@@ -601,23 +866,29 @@ const DASHBOARD_HTML = [
   '  <button id="authSubmit" style="width:100%;">Sign in</button>',
   '</div>',
 
+  // App shell
   '<div id="appShell" class="hidden">',
   '<header>',
   '  <h1 id="title">Areca<span>Net</span></h1>',
   '  <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">',
   '    <div class="status-pill"><span class="dot" id="dot"></span><span id="statusText">waiting…</span></div>',
   '    <button class="ghost" id="addDeviceBtn">Add Device</button>',
-  '    <button class="ghost" id="devicesBtn">My Devices</button>',
+  '    <button class="ghost" id="devicesTabBtn">Devices</button>',
   '    <button class="ghost" id="switchBtn">Switch</button>',
   '    <button class="ghost" id="logoutBtn">Logout</button>',
   '  </div>',
   '</header>',
 
-  '<div class="device-list hidden" id="devicesPanel">',
-  '  <div class="panel-title" style="margin-bottom:10px;">Connected Devices</div>',
-  '  <div id="devicesRows"></div>',
+  // Tab bar
+  '<div class="tab-bar">',
+  '  <button class="tab-btn active" id="tabDashboard">Dashboard</button>',
+  '  <button class="tab-btn" id="tabDevices">Devices</button>',
   '</div>',
 
+  // Dashboard view (areca + lpg)
+  '<div id="dashboardView">',
+
+  // Areca
   '<div id="arecaView">',
   '  <div class="safety-banner safe" id="arecaBanner">',
   '    <div>',
@@ -666,6 +937,7 @@ const DASHBOARD_HTML = [
   '  </div>',
   '</div>',
 
+  // LPG
   '<div id="lpgView" class="hidden">',
   '  <div class="safety-banner safe" id="safetyBanner">',
   '    <div>',
@@ -728,7 +1000,19 @@ const DASHBOARD_HTML = [
   '  </div>',
   '</div>',
 
+  '</div>', // dashboardView
+
+  // Devices view (separate tab)
+  '<div id="devicesView" class="hidden">',
+  '  <div class="panel">',
+  '    <div class="panel-header">',
+  '      <div class="panel-title">All Devices</div>',
+  '    </div>',
+  '    <div id="devicesCards"></div>',
+  '  </div>',
   '</div>',
+
+  '</div>', // appShell
 
   '<script>',
   'const $ = id => document.getElementById(id);',
@@ -739,7 +1023,8 @@ const DASHBOARD_HTML = [
   'let polling = false;',
   'let demoOn = false;',
   'let authMode = "login";',
-  'let currentPump = 0;',
+  'let editingDevice = "";',
+  'let currentTab = "dashboard";',
 
   'function show(id) { $(id).classList.remove("hidden"); }',
   'function hide(id) { $(id).classList.add("hidden"); }',
@@ -823,6 +1108,20 @@ const DASHBOARD_HTML = [
   '  lastTs = 0; poll();',
   '}',
 
+  // Tabs
+  '$("tabDashboard").addEventListener("click", () => setTab("dashboard"));',
+  '$("tabDevices").addEventListener("click", () => setTab("devices"));',
+  '$("devicesTabBtn").addEventListener("click", () => setTab("devices"));',
+  'function setTab(tab) {',
+  '  currentTab = tab;',
+  '  $("tabDashboard").classList.toggle("active", tab === "dashboard");',
+  '  $("tabDevices").classList.toggle("active", tab === "devices");',
+  '  $("dashboardView").classList.toggle("hidden", tab !== "dashboard");',
+  '  $("devicesView").classList.toggle("hidden", tab !== "devices");',
+  '  if (tab === "devices") loadDevices();',
+  '}',
+
+  // Pair
   '$("addDeviceBtn").addEventListener("click", () => show("pairModal"));',
   '$("pairCancel").addEventListener("click", () => hide("pairModal"));',
   '$("pairBtn").addEventListener("click", async () => {',
@@ -831,42 +1130,127 @@ const DASHBOARD_HTML = [
   '  if (!r.ok) { alert(r.error || "claim failed"); return; }',
   '  hide("pairModal"); alert("Device claimed!"); loadDevices();',
   '});',
-  '$("devicesBtn").addEventListener("click", () => {',
-  '  const p = $("devicesPanel");',
-  '  p.classList.toggle("hidden");',
-  '  if (!p.classList.contains("hidden")) loadDevices();',
+
+  // Role modal
+  'function openRoleModal(deviceId, currentRole, currentParent) {',
+  '  editingDevice = deviceId;',
+  '  $("roleDeviceName").textContent = deviceId;',
+  '  $("roleSelect").value = currentRole || "parent";',
+  '  $("roleParent").value = currentParent || "";',
+  '  show("roleModal");',
+  '}',
+  '$("roleCancelBtn").addEventListener("click", () => hide("roleModal"));',
+  '$("roleSaveBtn").addEventListener("click", async () => {',
+  '  const role = $("roleSelect").value;',
+  '  const parent_id = $("roleParent").value.trim();',
+  '  const r = await api("/api/device/role", { method:"POST", body: JSON.stringify({ device_id: editingDevice, role, parent_id }) });',
+  '  if (!r.ok) { alert(r.error || "role failed"); return; }',
+  '  hide("roleModal"); loadDevices();',
   '});',
 
+  // Devices tab: cards with serial console per device
   'async function loadDevices() {',
   '  const r = await api("/api/devices");',
   '  if (!r.ok) return;',
-  '  const rows = $("devicesRows");',
-  '  rows.innerHTML = "";',
-  '  if (!r.devices.length) { rows.innerHTML = "<div class=\\"muted\\">No devices yet.</div>"; return; }',
-  '  r.devices.forEach(d => {',
-  '    const div = document.createElement("div");',
-  '    div.className = "device-row";',
+  '  const wrap = $("devicesCards");',
+  '  wrap.innerHTML = "";',
+  '  if (!r.devices.length) { wrap.innerHTML = "<div class=\\"muted\\">No devices yet.</div>"; return; }',
+  '  r.devices.forEach(async d => {',
+  '    const card = document.createElement("div");',
+  '    card.className = "device-card";',
   '    const status = d.claimed ? "CLAIMED" : "UNCLAIMED";',
-  '    const owner = d.owner ? " · owner:" + d.owner : "";',
-  '    let meta = (d.ip_address || "no IP") + " · last seen " + timeAgo(d.last_seen);',
-  '    if (d.lat && d.lon) meta += " · 📍 " + d.lat.toFixed(4) + ", " + d.lon.toFixed(4);',
-  '    div.innerHTML = "<div><b>" + d.device_id + "</b> <span class=\\"muted\\">" + d.project + " · " + status + owner + "</span></div><div class=\\"device-meta\\">" + meta + "</div>";',
-  '    rows.appendChild(div);',
+  '    const role = d.role || "parent";',
+  '    const parentInfo = role === "child" ? (d.parent_id || "(unassigned)") : "—";',
+  '    let loc = "";',
   '    if (d.lat && d.lon) {',
-  '      fetch("/api/reverse-geocode?lat=" + d.lat + "&lon=" + d.lon)',
-  '        .then(res => res.json())',
-  '        .then(g => {',
-  '          if (g.ok) {',
-  '            const loc = [g.city, g.state, g.country].filter(Boolean).join(", ");',
-  '            if (loc) {',
-  '              const metaEl = div.querySelector(".device-meta");',
-  '              if (metaEl) metaEl.textContent += " · " + loc;',
-  '            }',
-  '          }',
-  '        })',
-  '        .catch(() => {});',
+  '      loc = d.lat.toFixed(4) + ", " + d.lon.toFixed(4);',
   '    }',
+  '    card.innerHTML =',
+  '      "<div style=\\"display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;\\">" +',
+  '        "<div>" +',
+  '          "<h3>" + d.device_id + "</h3>" +',
+  '          "<div class=\\"muted\\">" + d.project + " · " + status + (d.owner ? " · owner:" + d.owner : "") + "</div>" +',
+  '        "</div>" +',
+  '        "<div style=\\"display:flex;gap:8px;\\">" +',
+  '          "<button class=\\"ghost\\" onclick=\\"openRoleModal(\\x27" + d.device_id + "\\x27,\\x27" + role + "\\x27,\\x27" + (d.parent_id || "") + "\\x27)\\">Edit Role</button>" +',
+  '        "</div>" +',
+  '      "</div>" +',
+  '      "<div class=\\"device-kv\\">" +',
+  '        "<span>Role</span><b>" + role + "</b>" +',
+  '        "<span>Parent</span><b>" + parentInfo + "</b>" +',
+  '        "<span>WiFi SSID</span><b>" + (d.wifi_ssid || "—") + "</b>" +',
+  '        "<span>IP Address</span><b>" + (d.ip_address || "—") + "</b>" +',
+  '        "<span>Last Online</span><b>" + timeAgo(d.last_seen) + "</b>" +',
+  '        "<span>GPS</span><b id=\\"gps-" + d.device_id + "\\">" + (loc || "—") + "</b>" +',
+  '      "</div>" +',
+  '      "<div class=\\"cmd-quick\\">" +',
+  '        "<button onclick=\\"sendCmd(\\x27" + d.device_id + "\\x27,\\x27status\\x27,\\x27\\x27)\\">status</button>" +',
+  '        "<button onclick=\\"sendCmd(\\x27" + d.device_id + "\\x27,\\x27ping\\x27,\\x27\\x27)\\">ping</button>" +',
+  '        "<button onclick=\\"sendCmd(\\x27" + d.device_id + "\\x27,\\x27pair\\x27,\\x27\\x27)\\">pair</button>" +',
+  '        "<button onclick=\\"sendCmd(\\x27" + d.device_id + "\\x27,\\x27list\\x27,\\x27\\x27)\\">list wifi</button>" +',
+  '        "<button onclick=\\"sendCmd(\\x27" + d.device_id + "\\x27,\\x27wifi-scan\\x27,\\x27\\x27)\\">wifi-scan</button>" +',
+  '        "<button onclick=\\"sendCmd(\\x27" + d.device_id + "\\x27,\\x27reboot\\x27,\\x27\\x27)\\">reboot</button>" +',
+  '      "</div>" +',
+  '      "<div class=\\"serial-input-row\\">" +',
+  '        "<input id=\\"cmd-" + d.device_id + "\\" placeholder=\\"Type command: register / switch / pump 1 / threshold 450 ...\\">" +',
+  '        "<button onclick=\\"sendCustomCmd(\\x27" + d.device_id + "\\x27)\\">Send</button>" +',
+  '      "</div>" +',
+  '      "<div class=\\"serial-console\\" id=\\"console-" + d.device_id + "\\" style=\\"margin-top:10px;\\">Loading console...</div>";',
+  '    wrap.appendChild(card);',
+  '    if (loc) {',
+  '      fetch("/api/reverse-geocode?lat=" + d.lat + "&lon=" + d.lon).then(x => x.json()).then(g => {',
+  '        if (g.ok) {',
+  '          const parts = [g.city, g.state, g.country].filter(Boolean).join(", ");',
+  '          const el = document.getElementById("gps-" + d.device_id);',
+  '          if (el) el.textContent = loc + (parts ? " · " + parts : "");',
+  '        }',
+  '      }).catch(() => {});',
+  '    }',
+  '    loadConsole(d.device_id);',
   '  });',
+  '}',
+
+  'window.openRoleModal = openRoleModal;',
+  'window.sendCmd = async function(deviceId, command, args) {',
+  '  await api("/api/device/command", { method:"POST", body: JSON.stringify({ device_id: deviceId, command, args: args || "" }) });',
+  '  loadConsole(deviceId);',
+  '};',
+  'window.sendCustomCmd = async function(deviceId) {',
+  '  const inp = document.getElementById("cmd-" + deviceId);',
+  '  const raw = inp.value.trim();',
+  '  if (!raw) return;',
+  '  let command = raw, args = "";',
+  '  const sp = raw.indexOf(" ");',
+  '  if (sp > 0) { command = raw.substring(0, sp); args = raw.substring(sp + 1); }',
+  '  inp.value = "";',
+  '  await api("/api/device/command", { method:"POST", body: JSON.stringify({ device_id: deviceId, command, args }) });',
+  '  loadConsole(deviceId);',
+  '};',
+
+  'async function loadConsole(deviceId) {',
+  '  const el = document.getElementById("console-" + deviceId);',
+  '  if (!el) return;',
+  '  const [cmdsRes, logsRes] = await Promise.all([',
+  '    api("/api/device/command-history?device_id=" + deviceId),',
+  '    api("/api/device/logs?device_id=" + deviceId)',
+  '  ]);',
+  '  let html = "";',
+  '  if (logsRes.ok && logsRes.logs && logsRes.logs.length) {',
+  '    html += "<div style=\\"color:#64748b;\\">--- device log ---</div>";',
+  '    logsRes.logs.forEach(l => {',
+  '      html += "[" + new Date(l.ts).toLocaleTimeString() + "] " + l.line + "\\n";',
+  '    });',
+  '  }',
+  '  if (cmdsRes.ok && cmdsRes.history && cmdsRes.history.length) {',
+  '    html += "<div style=\\"color:#64748b;margin-top:6px;\\">--- commands ---</div>";',
+  '    cmdsRes.history.forEach(c => {',
+  '      const st = c.status === "done" ? "✔" : c.status === "error" ? "✘" : "…";',
+  '      html += st + " " + c.command + (c.args ? " " + c.args : "") + " [" + c.status + "] " + (c.result || "") + "\\n";',
+  '    });',
+  '  }',
+  '  if (!html) html = "No output yet.";',
+  '  el.innerHTML = html;',
+  '  el.scrollTop = el.scrollHeight;',
   '}',
 
   'function setBar(id, pct) { $(id).style.width = Math.max(0, Math.min(100, pct)) + "%"; }',
@@ -912,7 +1296,7 @@ const DASHBOARD_HTML = [
   '  setBar("ldrbar", pct(ldr)); setBar("rainbar", pct(rain));',
   '  const deepDry = s3 > 600, shallowDry = s1 > 600, raining = rain < 400, daylight = ldr > 400;',
   '  setPill("pillDaylight", daylight); setPill("pillRain", raining); setPill("pillDry", deepDry);',
-  '  const pumpOn = Number(d.pump) === 1; currentPump = pumpOn ? 1 : 0;',
+  '  const pumpOn = Number(d.pump) === 1;',
   '  setPill("pillPump", pumpOn);',
   '  const banner = $("arecaBanner");',
   '  banner.classList.remove("safe","warn","orange","critical");',
@@ -1009,6 +1393,7 @@ const DASHBOARD_HTML = [
 
   '(async () => { await refreshMe(); })();',
   'setInterval(poll, 1000);',
+  'setInterval(() => { if (currentTab === "devices" && token) loadDevices(); }, 5000);',
   '</script>',
   '</body>',
   '</html>'
