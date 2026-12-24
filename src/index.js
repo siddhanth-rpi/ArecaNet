@@ -1,5 +1,5 @@
 // ============================================================
-// ArecaNet / GasGuard Worker — per-user demo, new-user signup
+// ArecaNet / GasGuard Worker
 // ============================================================
 
 export default {
@@ -8,6 +8,7 @@ export default {
     const path = url.pathname;
     const method = request.method;
 
+    // ---------- CORS ----------
     if (method === "OPTIONS") {
       return new Response(null, {
         status: 204,
@@ -19,6 +20,7 @@ export default {
       });
     }
 
+    // ---------- PING ----------
     if (path === "/api/ping" && method === "GET") {
       return json({ ok: true, ts: Date.now() });
     }
@@ -64,7 +66,6 @@ export default {
            VALUES (?, ?, 0, ?)`
         ).bind(username, hash, Date.now()).run();
 
-        // auto-login
         const user = await env.DB.prepare(
           `SELECT id, username, is_admin FROM users WHERE username = ?`
         ).bind(username).first();
@@ -233,7 +234,7 @@ export default {
         const { on } = await request.json();
         const v = on ? 1 : 0;
 
-        // only allow demo if user owns at least one lpg device (or is admin)
+        // Non-admins must own at least one lpg device
         if (!u.is_admin) {
           const owned = await env.DB.prepare(
             `SELECT COUNT(*) AS c FROM devices WHERE owner_id = ? AND project = 'lpg'`
@@ -243,10 +244,20 @@ export default {
           }
         }
 
+        // 1) Per-user demo flag
         await env.DB.prepare(
           `UPDATE users SET demo_lpg = ? WHERE id = ?`
         ).bind(v, u.id).run();
-        return json({ ok: true, demo_lpg: v });
+
+        // 2) Also flip gas_cut so the ESP actually moves the servo
+        const ts = Date.now();
+        await env.DB.prepare(
+          `INSERT INTO commands (project, gas_cut, updated_at)
+           VALUES ('lpg', ?, ?)
+           ON CONFLICT(project) DO UPDATE SET gas_cut = ?, updated_at = ?`
+        ).bind(v, ts, v, ts).run();
+
+        return json({ ok: true, demo_lpg: v, gas_cut: v });
       } catch (e) {
         return json({ ok: false, error: e.message }, 400);
       }
@@ -327,7 +338,11 @@ export default {
 
       try {
         if (project === "lpg") {
-          // Check per-user demo: only trigger for authenticated user's own demo flag
+          const cmd = await env.DB.prepare(
+            `SELECT gas_cut FROM commands WHERE project = 'lpg'`
+          ).first();
+          const gas_cut = cmd ? Number(cmd.gas_cut) : 0;
+
           const u = await currentUser(request, env);
           if (u && u.demo_lpg) {
             return json({
@@ -335,7 +350,7 @@ export default {
               red_led: 1, green_led: 0, buzzer: 1, fan: 1, alarm: 1,
               temp: 41.5, hum: 22.0,
               ts: Date.now(),
-              gas_cut: 1,
+              gas_cut: gas_cut,
               demo: 1,
             });
           }
@@ -344,15 +359,13 @@ export default {
             `SELECT mq5, mq7, red_led, green_led, buzzer, fan, alarm, temp, hum, ts
              FROM lpg_readings ORDER BY id DESC LIMIT 1`
           ).first();
-          const cmd = await env.DB.prepare(
-            `SELECT gas_cut FROM commands WHERE project = 'lpg'`
-          ).first();
+
           return json({
             ...(row || {
               mq5: 0, mq7: 0, red_led: 0, green_led: 0,
               buzzer: 0, fan: 0, alarm: 0, temp: 0, hum: 0, ts: 0,
             }),
-            gas_cut: cmd ? Number(cmd.gas_cut) : 0,
+            gas_cut: gas_cut,
             demo: 0,
           });
         }
@@ -461,8 +474,7 @@ async function pbkdf2(password, saltHex, iterations, keyLen) {
   const salt = hexToBytes(saltHex);
   const bits = await crypto.subtle.deriveBits(
     { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
-    pwKey,
-    keyLen * 8
+    pwKey, keyLen * 8
   );
   return bytesToHex(new Uint8Array(bits));
 }
@@ -483,9 +495,7 @@ async function verifyPassword(password, stored) {
     const expected = parts[3];
     const hash = await pbkdf2(password, salt, iterations, 32);
     return timingSafeEqual(hash, expected);
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 function timingSafeEqual(a, b) {
@@ -531,7 +541,7 @@ async function currentUser(request, env) {
 }
 
 // ============================================================
-// Dashboard UI
+// Dashboard UI (no backticks inside)
 // ============================================================
 const DASHBOARD_HTML = [
   '<!DOCTYPE html>',
@@ -642,7 +652,6 @@ const DASHBOARD_HTML = [
   '</head>',
   '<body>',
 
-  '<!-- Selector modal -->',
   '<div class="modal-backdrop hidden" id="selectorModal">',
   '  <div class="modal">',
   '    <h2>Choose Project</h2>',
@@ -652,7 +661,6 @@ const DASHBOARD_HTML = [
   '  </div>',
   '</div>',
 
-  '<!-- Add device modal -->',
   '<div class="modal-backdrop hidden" id="pairModal">',
   '  <div class="modal">',
   '    <h2>Add Device</h2>',
@@ -663,7 +671,6 @@ const DASHBOARD_HTML = [
   '  </div>',
   '</div>',
 
-  '<!-- Auth panel (shown when logged out) -->',
   '<div class="auth-panel" id="authPanel">',
   '  <h2>ArecaNet / GasGuard</h2>',
   '  <div class="auth-tabs">',
@@ -675,7 +682,6 @@ const DASHBOARD_HTML = [
   '  <button id="authSubmit" style="width:100%;">Sign in</button>',
   '</div>',
 
-  '<!-- App shell (shown when logged in) -->',
   '<div id="appShell" class="hidden">',
   '<header>',
   '  <h1 id="title">Areca<span>Net</span></h1>',
@@ -693,7 +699,6 @@ const DASHBOARD_HTML = [
   '  <div id="devicesRows"></div>',
   '</div>',
 
-  '<!-- ARECA -->',
   '<div id="arecaView">',
   '  <div class="safety-banner safe" id="arecaBanner">',
   '    <div>',
@@ -731,7 +736,6 @@ const DASHBOARD_HTML = [
   '  </div>',
   '</div>',
 
-  '<!-- LPG -->',
   '<div id="lpgView" class="hidden">',
   '  <div class="safety-banner safe" id="safetyBanner">',
   '    <div>',
@@ -794,7 +798,7 @@ const DASHBOARD_HTML = [
   '  </div>',
   '</div>',
 
-  '</div>',  // appShell close
+  '</div>',
 
   '<script>',
   'const $ = id => document.getElementById(id);',
@@ -815,7 +819,6 @@ const DASHBOARD_HTML = [
   '  return fetch(path, opts).then(r => r.json());',
   '}',
 
-  // -------- Auth tabs --------
   '$("tabLogin").addEventListener("click", () => setAuthMode("login"));',
   '$("tabSignup").addEventListener("click", () => setAuthMode("signup"));',
   'function setAuthMode(mode) {',
@@ -857,7 +860,6 @@ const DASHBOARD_HTML = [
   '  return true;',
   '}',
 
-  // -------- Project selector --------
   '$("selectorModal").addEventListener("click", e => {',
   '  if (e.target.classList.contains("project-btn")) {',
   '    currentProject = e.target.dataset.project;',
@@ -881,7 +883,6 @@ const DASHBOARD_HTML = [
   '  lastTs = 0; poll();',
   '}',
 
-  // -------- Add device / list --------
   '$("addDeviceBtn").addEventListener("click", () => show("pairModal"));',
   '$("pairCancel").addEventListener("click", () => hide("pairModal"));',
   '$("pairBtn").addEventListener("click", async () => {',
@@ -911,7 +912,6 @@ const DASHBOARD_HTML = [
   '  });',
   '}',
 
-  // -------- Chart --------
   'function setBar(id, pct) { $(id).style.width = Math.max(0, Math.min(100, pct)) + "%"; }',
   'function setPill(id, on) { $(id).classList.toggle("on", !!on); }',
   'function drawLineChart(canvasId, rows, series) {',
@@ -944,7 +944,6 @@ const DASHBOARD_HTML = [
   '  });',
   '}',
 
-  // -------- Renderers --------
   'function renderAreca(d) {',
   '  const s1 = Number(d.s1)||0, s2 = Number(d.s2)||0, s3 = Number(d.s3)||0;',
   '  const ldr = Number(d.ldr)||0, rain = Number(d.rain)||0;',
@@ -989,7 +988,6 @@ const DASHBOARD_HTML = [
   '  $("envWarn").classList.toggle("active", temp >= 35);',
   '}',
 
-  // -------- Poll --------
   'async function poll() {',
   '  if (!currentProject || !me || polling) return;',
   '  polling = true;',
@@ -1016,7 +1014,6 @@ const DASHBOARD_HTML = [
   '  finally { polling = false; }',
   '}',
 
-  // -------- Gas valve --------
   '$("cutValveBtn").addEventListener("click", async () => {',
   '  await api("/api/gas-cut", { method:"POST", body: JSON.stringify({ cut: 1 }) });',
   '  lastTs = 0; poll();',
@@ -1026,7 +1023,6 @@ const DASHBOARD_HTML = [
   '  lastTs = 0; poll();',
   '});',
 
-  // -------- Demo toggle (inside app, only own devices) --------
   'function syncDemoBtn() {',
   '  const btn = $("demoBtn");',
   '  if (!btn) return;',
@@ -1042,10 +1038,7 @@ const DASHBOARD_HTML = [
   '  lastTs = 0; poll();',
   '});',
 
-  // -------- Boot --------
-  '(async () => {',
-  '  await refreshMe();',
-  '})();',
+  '(async () => { await refreshMe(); })();',
   'setInterval(poll, 1000);',
   '</script>',
   '</body>',
