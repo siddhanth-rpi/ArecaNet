@@ -824,7 +824,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       </div>
       <canvas id="lpgChart" width="1200" height="180"></canvas>
     </div>
-
+</html>`
     <div class="control">
       <div>
        
