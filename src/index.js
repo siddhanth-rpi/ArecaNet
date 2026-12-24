@@ -1,5 +1,5 @@
 // ============================================================
-// ArecaNet / GasGuard Worker
+// ArecaNet / GasGuard Worker — improved UI + location
 // ============================================================
 
 export default {
@@ -8,7 +8,6 @@ export default {
     const path = url.pathname;
     const method = request.method;
 
-    // ---------- CORS ----------
     if (method === "OPTIONS") {
       return new Response(null, {
         status: 204,
@@ -20,7 +19,6 @@ export default {
       });
     }
 
-    // ---------- PING ----------
     if (path === "/api/ping" && method === "GET") {
       return json({ ok: true, ts: Date.now() });
     }
@@ -208,18 +206,46 @@ export default {
         let rows;
         if (u.is_admin) {
           const r = await env.DB.prepare(
-            `SELECT d.id, d.device_id, d.project, d.claimed, d.ip_address, d.last_seen, d.created_at, u.username AS owner
+            `SELECT d.id, d.device_id, d.project, d.claimed, d.ip_address, d.last_seen,
+                    d.created_at, d.lat, d.lon, u.username AS owner
              FROM devices d LEFT JOIN users u ON d.owner_id = u.id ORDER BY d.id DESC`
           ).all();
           rows = r.results || [];
         } else {
           const r = await env.DB.prepare(
-            `SELECT id, device_id, project, claimed, ip_address, last_seen, created_at
+            `SELECT id, device_id, project, claimed, ip_address, last_seen, created_at, lat, lon
              FROM devices WHERE owner_id = ? ORDER BY id DESC`
           ).bind(u.id).all();
           rows = r.results || [];
         }
         return json({ ok: true, devices: rows });
+      } catch (e) {
+        return json({ ok: false, error: e.message }, 500);
+      }
+    }
+
+    // ---------- REVERSE GEOCODE ----------
+    if (path === "/api/reverse-geocode" && method === "GET") {
+      const lat = url.searchParams.get("lat");
+      const lon = url.searchParams.get("lon");
+      if (!lat || !lon) return json({ ok: false, error: "missing lat/lon" }, 400);
+      try {
+        const r = await fetch(
+          "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=" +
+          encodeURIComponent(lat) + "&longitude=" + encodeURIComponent(lon) +
+          "&localityLanguage=en"
+        );
+        if (!r.ok) return json({ ok: false, error: "geocode failed" }, 502);
+        const g = await r.json();
+        return json({
+          ok: true,
+          country: g.countryName || "",
+          country_code: g.countryCode || "",
+          state: g.principalSubdivision || "",
+          city: g.city || g.locality || "",
+          lat: Number(lat),
+          lon: Number(lon),
+        });
       } catch (e) {
         return json({ ok: false, error: e.message }, 500);
       }
@@ -234,7 +260,6 @@ export default {
         const { on } = await request.json();
         const v = on ? 1 : 0;
 
-        // Non-admins must own at least one lpg device
         if (!u.is_admin) {
           const owned = await env.DB.prepare(
             `SELECT COUNT(*) AS c FROM devices WHERE owner_id = ? AND project = 'lpg'`
@@ -244,12 +269,10 @@ export default {
           }
         }
 
-        // 1) Per-user demo flag
         await env.DB.prepare(
           `UPDATE users SET demo_lpg = ? WHERE id = ?`
         ).bind(v, u.id).run();
 
-        // 2) Also flip gas_cut so the ESP actually moves the servo
         const ts = Date.now();
         await env.DB.prepare(
           `INSERT INTO commands (project, gas_cut, updated_at)
@@ -294,6 +317,11 @@ export default {
             await env.DB.prepare(
               `UPDATE devices SET last_seen = ?, ip_address = ? WHERE device_id = ?`
             ).bind(ts, d.ip || "", d.device_id).run();
+            if (d.lat && d.lon) {
+              await env.DB.prepare(
+                `UPDATE devices SET lat = ?, lon = ? WHERE device_id = ?`
+              ).bind(Number(d.lat), Number(d.lon), d.device_id).run();
+            }
           }
 
           const cmd = await env.DB.prepare(
@@ -321,6 +349,17 @@ export default {
           ts,
           "areca"
         ).run();
+
+        if (d.device_id) {
+          await env.DB.prepare(
+            `UPDATE devices SET last_seen = ?, ip_address = ? WHERE device_id = ?`
+          ).bind(ts, d.ip || "", d.device_id).run();
+          if (d.lat && d.lon) {
+            await env.DB.prepare(
+              `UPDATE devices SET lat = ?, lon = ? WHERE device_id = ?`
+            ).bind(Number(d.lat), Number(d.lon), d.device_id).run();
+          }
+        }
 
         const cmd = await env.DB.prepare(
           `SELECT pump FROM commands WHERE project = 'areca'`
@@ -375,9 +414,13 @@ export default {
            FROM readings WHERE project = 'areca' OR project IS NULL
            ORDER BY id DESC LIMIT 1`
         ).first();
-        return json(
-          row || { s1: 0, s2: 0, s3: 0, ldr: 0, rain: 0, temp: 0, hum: 0, ts: 0 }
-        );
+        const cmd = await env.DB.prepare(
+          `SELECT pump FROM commands WHERE project = 'areca'`
+        ).first();
+        return json({
+          ...(row || { s1: 0, s2: 0, s3: 0, ldr: 0, rain: 0, temp: 0, hum: 0, ts: 0 }),
+          pump: cmd ? Number(cmd.pump) : 0,
+        });
       } catch (e) {
         return json({ ok: false, error: e.message }, 500);
       }
@@ -421,6 +464,26 @@ export default {
            ON CONFLICT(project) DO UPDATE SET gas_cut = ?, updated_at = ?`
         ).bind(v, ts, v, ts).run();
         return json({ ok: true, gas_cut: v });
+      } catch (e) {
+        return json({ ok: false, error: e.message }, 400);
+      }
+    }
+
+    // ---------- PUMP ----------
+    if (path === "/api/pump" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const { pump } = await request.json();
+        const v = Number(pump) ? 1 : 0;
+        const ts = Date.now();
+        await env.DB.prepare(
+          `INSERT INTO commands (project, pump, updated_at)
+           VALUES ('areca', ?, ?)
+           ON CONFLICT(project) DO UPDATE SET pump = ?, updated_at = ?`
+        ).bind(v, ts, v, ts).run();
+        return json({ ok: true, pump: v });
       } catch (e) {
         return json({ ok: false, error: e.message }, 400);
       }
@@ -541,7 +604,7 @@ async function currentUser(request, env) {
 }
 
 // ============================================================
-// Dashboard UI (no backticks inside)
+// Dashboard UI
 // ============================================================
 const DASHBOARD_HTML = [
   '<!DOCTYPE html>',
@@ -644,8 +707,9 @@ const DASHBOARD_HTML = [
   '  .auth-tab { flex:1; padding:10px; text-align:center; border-radius:8px; background:var(--card-2); color:var(--muted); cursor:pointer; font-weight:600; font-size:14px; border:1px solid transparent; }',
   '  .auth-tab.active { color:var(--text); border-color:var(--accent); }',
   '  .device-list { background:var(--card); border:1px solid var(--card-2); border-radius:12px; padding:18px; margin-bottom:16px; }',
-  '  .device-row { display:flex; justify-content:space-between; align-items:center; padding:10px 0; border-bottom:1px solid var(--card-2); font-size:14px; }',
+  '  .device-row { display:flex; justify-content:space-between; align-items:center; padding:10px 0; border-bottom:1px solid var(--card-2); font-size:14px; gap:12px; flex-wrap:wrap; }',
   '  .device-row:last-child { border-bottom:none; }',
+  '  .device-meta { color:var(--muted); font-size:12px; }',
   '  .muted { color:var(--muted); font-size:12px; }',
   '  .hidden { display:none; }',
   '</style>',
@@ -656,7 +720,7 @@ const DASHBOARD_HTML = [
   '  <div class="modal">',
   '    <h2>Choose Project</h2>',
   '    <p>Which dashboard do you want to open?</p>',
-  '    <button class="project-btn" data-project="areca">ArecaNet Irrigation<small>Soil · DHT11 · LDR · Rain</small></button>',
+  '    <button class="project-btn" data-project="areca">ArecaNet Irrigation<small>Soil · DHT11 · LDR · Rain · Pump</small></button>',
   '    <button class="project-btn" data-project="lpg">GasGuard — LPG Safety<small>MQ5 · MQ7 · DHT11 · Servo Valve</small></button>',
   '  </div>',
   '</div>',
@@ -709,6 +773,7 @@ const DASHBOARD_HTML = [
   '        <div class="hw-pill" id="pillDaylight"><span class="led"></span>Daylight</div>',
   '        <div class="hw-pill warn" id="pillRain"><span class="led"></span>Rain Detected</div>',
   '        <div class="hw-pill alarm" id="pillDry"><span class="led"></span>Deep Zone Dry</div>',
+  '        <div class="hw-pill" id="pillPump"><span class="led"></span>Pump</div>',
   '      </div>',
   '    </div>',
   '    <div class="depth-stack">',
@@ -733,6 +798,16 @@ const DASHBOARD_HTML = [
   '      </div>',
   '    </div>',
   '    <canvas id="arecaChart" width="1200" height="180"></canvas>',
+  '  </div>',
+  '  <div class="control">',
+  '    <div>',
+  '      <div style="font-weight:600;">Pump Control</div>',
+  '      <div class="muted">Manual pump override</div>',
+  '    </div>',
+  '    <div style="display:flex;gap:10px;">',
+  '      <button id="pumpOnBtn" class="ok">START PUMP</button>',
+  '      <button id="pumpOffBtn" class="danger">STOP PUMP</button>',
+  '    </div>',
   '  </div>',
   '</div>',
 
@@ -809,6 +884,7 @@ const DASHBOARD_HTML = [
   'let polling = false;',
   'let demoOn = false;',
   'let authMode = "login";',
+  'let currentPump = 0;',
 
   'function show(id) { $(id).classList.remove("hidden"); }',
   'function hide(id) { $(id).classList.add("hidden"); }',
@@ -817,6 +893,15 @@ const DASHBOARD_HTML = [
   '  opts.headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});',
   '  if (token) opts.headers["Authorization"] = "Bearer " + token;',
   '  return fetch(path, opts).then(r => r.json());',
+  '}',
+
+  'function timeAgo(ts) {',
+  '  if (!ts) return "never";',
+  '  const s = Math.floor((Date.now() - ts) / 1000);',
+  '  if (s < 60) return s + "s ago";',
+  '  if (s < 3600) return Math.floor(s / 60) + "m ago";',
+  '  if (s < 86400) return Math.floor(s / 3600) + "h ago";',
+  '  return Math.floor(s / 86400) + "d ago";',
   '}',
 
   '$("tabLogin").addEventListener("click", () => setAuthMode("login"));',
@@ -896,6 +981,7 @@ const DASHBOARD_HTML = [
   '  p.classList.toggle("hidden");',
   '  if (!p.classList.contains("hidden")) loadDevices();',
   '});',
+
   'async function loadDevices() {',
   '  const r = await api("/api/devices");',
   '  if (!r.ok) return;',
@@ -907,8 +993,24 @@ const DASHBOARD_HTML = [
   '    div.className = "device-row";',
   '    const status = d.claimed ? "CLAIMED" : "UNCLAIMED";',
   '    const owner = d.owner ? " · owner:" + d.owner : "";',
-  '    div.innerHTML = "<div><b>" + d.device_id + "</b> <span class=\\"muted\\">" + d.project + " · " + status + owner + "</span></div><div class=\\"muted\\">" + (d.ip_address || "") + "</div>";',
+  '    let meta = (d.ip_address || "no IP") + " · last seen " + timeAgo(d.last_seen);',
+  '    if (d.lat && d.lon) meta += " · 📍 " + d.lat.toFixed(4) + ", " + d.lon.toFixed(4);',
+  '    div.innerHTML = "<div><b>" + d.device_id + "</b> <span class=\\"muted\\">" + d.project + " · " + status + owner + "</span></div><div class=\\"device-meta\\">" + meta + "</div>";',
   '    rows.appendChild(div);',
+  '    if (d.lat && d.lon) {',
+  '      fetch("/api/reverse-geocode?lat=" + d.lat + "&lon=" + d.lon)',
+  '        .then(res => res.json())',
+  '        .then(g => {',
+  '          if (g.ok) {',
+  '            const loc = [g.city, g.state, g.country].filter(Boolean).join(", ");',
+  '            if (loc) {',
+  '              const metaEl = div.querySelector(".device-meta");',
+  '              if (metaEl) metaEl.textContent += " · " + loc;',
+  '            }',
+  '          }',
+  '        })',
+  '        .catch(() => {});',
+  '    }',
   '  });',
   '}',
 
@@ -955,10 +1057,13 @@ const DASHBOARD_HTML = [
   '  setBar("ldrbar", pct(ldr)); setBar("rainbar", pct(rain));',
   '  const deepDry = s3 > 600, shallowDry = s1 > 600, raining = rain < 400, daylight = ldr > 400;',
   '  setPill("pillDaylight", daylight); setPill("pillRain", raining); setPill("pillDry", deepDry);',
+  '  const pumpOn = Number(d.pump) === 1; currentPump = pumpOn ? 1 : 0;',
+  '  setPill("pillPump", pumpOn);',
   '  const banner = $("arecaBanner");',
   '  banner.classList.remove("safe","warn","orange","critical");',
   '  let state = "SOIL OPTIMAL", sub = "Root zone moisture is sufficient.", cls = "safe";',
-  '  if (raining) { state = "RAIN DETECTED"; sub = "Irrigation suspended."; cls = "warn"; }',
+  '  if (pumpOn) { state = "PUMP RUNNING"; sub = "Irrigation pump active — manual override."; cls = "orange"; }',
+  '  else if (raining) { state = "RAIN DETECTED"; sub = "Irrigation suspended."; cls = "warn"; }',
   '  else if (deepDry && daylight) { state = "IRRIGATION RECOMMENDED"; sub = "Deep zone dry."; cls = "orange"; }',
   '  else if (deepDry) { state = "DEEP ZONE DRY"; sub = "Waiting for daylight."; cls = "warn"; }',
   '  else if (shallowDry) { state = "SURFACE DRYING"; sub = "Deep still moist."; cls = "warn"; }',
@@ -1020,6 +1125,15 @@ const DASHBOARD_HTML = [
   '});',
   '$("openValveBtn").addEventListener("click", async () => {',
   '  await api("/api/gas-cut", { method:"POST", body: JSON.stringify({ cut: 0 }) });',
+  '  lastTs = 0; poll();',
+  '});',
+
+  '$("pumpOnBtn").addEventListener("click", async () => {',
+  '  await api("/api/pump", { method:"POST", body: JSON.stringify({ pump: 1 }) });',
+  '  lastTs = 0; poll();',
+  '});',
+  '$("pumpOffBtn").addEventListener("click", async () => {',
+  '  await api("/api/pump", { method:"POST", body: JSON.stringify({ pump: 0 }) });',
   '  lastTs = 0; poll();',
   '});',
 
