@@ -520,6 +520,25 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
+    // ---------- Delete device (cascade) ----------
+    if (path.startsWith("/api/device/") && method === "DELETE" && path.split("/").length === 4) {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      const did = decodeURIComponent(path.split("/").pop());
+      try {
+        const row = await env.DB.prepare(`SELECT id, owner_id FROM devices WHERE device_id = ?`).bind(did).first();
+        if (!row) return json({ ok: false, error: "device not found" }, 404);
+        if (!u.is_admin && row.owner_id !== u.id) return json({ ok: false, error: "forbidden" }, 403);
+        await env.DB.prepare(`DELETE FROM device_sensors WHERE device_id = ?`).bind(did).run();
+        await env.DB.prepare(`DELETE FROM sensor_readings WHERE device_id = ?`).bind(did).run();
+        await env.DB.prepare(`DELETE FROM device_commands WHERE device_id = ?`).bind(did).run();
+        await env.DB.prepare(`DELETE FROM device_logs WHERE device_id = ?`).bind(did).run();
+        await env.DB.prepare(`DELETE FROM devices WHERE device_id = ?`).bind(did).run();
+        return json({ ok: true, device_id: did });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
     // ---------- Reverse geocode ----------
     if (path === "/api/reverse-geocode" && method === "GET") {
       const lat = url.searchParams.get("lat");
