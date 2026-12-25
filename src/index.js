@@ -69,15 +69,42 @@ export default {
     }
 
     // ---------- LATEST ----------
-    if (path === "/api/latest/areca") {
-      const row = await env.DB.prepare(`SELECT * FROM areca_live WHERE id=1`).first();
-      const hist = await env.DB.prepare(`SELECT * FROM areca_history ORDER BY id DESC LIMIT 30`).all();
+    if (path === "/api/latest/lpg") {
+      const row = await env.DB.prepare(`SELECT * FROM lpg_live WHERE id=1`).first();
+      if (row && row.demo === 1) {
+        return json({
+          mq5_ok: 1, mq5: 940, mq7_ok: 1, mq7: 860,
+          dht_ok: 1, temp: 41.5, hum: 22.0,
+          servo: 1, alarm: 1, demo: 1, ts: Date.now(),
+          history: []
+        });
+      }
+      const hist = await env.DB.prepare(`SELECT * FROM lpg_history ORDER BY id DESC LIMIT 30`).all();
       return json({ ...(row || {}), history: (hist.results || []).reverse() });
     }
     if (path === "/api/latest/lpg") {
       const row = await env.DB.prepare(`SELECT * FROM lpg_live WHERE id=1`).first();
+      if (row && row.demo === 1) {
+        return json({
+          mq5_ok: 1, mq5: 940, mq7_ok: 1, mq7: 860,
+          dht_ok: 1, temp: 41.5, hum: 22.0,
+          servo: 1, alarm: 1, demo: 1, ts: Date.now(),
+          history: []
+        });
+      }
       const hist = await env.DB.prepare(`SELECT * FROM lpg_history ORDER BY id DESC LIMIT 30`).all();
       return json({ ...(row || {}), history: (hist.results || []).reverse() });
+    }
+
+    // ---------- DEMO toggle ----------
+    if (path === "/api/demo" && m === "POST") {
+      const { project, on } = await request.json();
+      if (project === "lpg") {
+        await env.DB.prepare(`UPDATE lpg_live SET demo=? WHERE id=1`).bind(on ? 1 : 0).run();
+      } else {
+        await env.DB.prepare(`UPDATE areca_live SET demo=? WHERE id=1`).bind(on ? 1 : 0).run();
+      }
+      return json({ ok: true });
     }
 
     // ---------- COMMAND (only pump / gas cut) ----------
