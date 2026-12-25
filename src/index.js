@@ -375,8 +375,32 @@ export default {
     }
 
     // ---------- Latest / history (legacy, kept) ----------
-    if (path === "/api/latest" && method === "GET") { /* unchanged — paste previous version */ }
-    if (path === "/api/history" && method === "GET") { /* unchanged — paste previous version */ }
+    if (path === "/api/latest" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const project = (url.searchParams.get("project") || "areca").toLowerCase();
+      try {
+        if (project === "lpg") {
+          const row = await env.DB.prepare(`SELECT mq5, mq7, red_led, green_led, buzzer, fan, alarm, temp, hum, ts, demo FROM lpg_readings ORDER BY id DESC LIMIT 1`).first();
+          return json({ ok: true, project: "lpg", latest: row || null });
+        }
+        const row = await env.DB.prepare(`SELECT s1, s2, s3, ldr, rain, temp, hum, ts FROM readings WHERE project = 'areca' ORDER BY id DESC LIMIT 1`).first();
+        return json({ ok: true, project: "areca", latest: row || null });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    if (path === "/api/history" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const project = (url.searchParams.get("project") || "areca").toLowerCase();
+      const limit = Math.min(200, Number(url.searchParams.get("limit")) || 50);
+      try {
+        if (project === "lpg") {
+          const { results } = await env.DB.prepare(`SELECT mq5, mq7, red_led, green_led, buzzer, fan, alarm, temp, hum, ts FROM lpg_readings ORDER BY id DESC LIMIT ?`).bind(limit).all();
+          return json({ ok: true, project: "lpg", history: (results || []).reverse() });
+        }
+        const { results } = await env.DB.prepare(`SELECT s1, s2, s3, ldr, rain, temp, hum, ts FROM readings WHERE project = 'areca' ORDER BY id DESC LIMIT ?`).bind(limit).all();
+        return json({ ok: true, project: "areca", history: (results || []).reverse() });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
 
     // ---------- Commands (device polls for web-issued commands) ----------
     if (path === "/api/device/command" && method === "POST") {
@@ -446,6 +470,56 @@ export default {
       } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
+    // ---------- Demo mode (LPG) ----------
+    if (path === "/api/demo" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const { on } = await request.json();
+        const val = Number(on) ? 1 : 0;
+        if (!u.is_admin) {
+          const own = await env.DB.prepare(`SELECT id FROM devices WHERE owner_id = ? AND project = 'lpg' LIMIT 1`).bind(u.id).first();
+          if (!own) return json({ ok: false, error: "forbidden" }, 403);
+        }
+        await env.DB.prepare(`UPDATE users SET demo_lpg = ? WHERE id = ?`).bind(val, u.id).run();
+        const ex = await env.DB.prepare(`SELECT project FROM commands WHERE project = 'lpg'`).first();
+        if (ex) await env.DB.prepare(`UPDATE commands SET gas_cut = ?, updated_at = ? WHERE project = 'lpg'`).bind(val, Date.now()).run();
+        else await env.DB.prepare(`INSERT INTO commands (project, pump, gas_cut, updated_at) VALUES ('lpg', 0, ?, ?)`).bind(val, Date.now()).run();
+        return json({ ok: true, demo_lpg: val });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    // ---------- Gas cut (LPG) ----------
+    if (path === "/api/gas-cut" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const { cut } = await request.json();
+        const val = Number(cut) ? 1 : 0;
+        const ex = await env.DB.prepare(`SELECT project FROM commands WHERE project = 'lpg'`).first();
+        if (ex) await env.DB.prepare(`UPDATE commands SET gas_cut = ?, updated_at = ? WHERE project = 'lpg'`).bind(val, Date.now()).run();
+        else await env.DB.prepare(`INSERT INTO commands (project, pump, gas_cut, updated_at) VALUES ('lpg', 0, ?, ?)`).bind(val, Date.now()).run();
+        return json({ ok: true, gas_cut: val });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    // ---------- Pump (Areca) ----------
+    if (path === "/api/pump" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const { pump } = await request.json();
+        const val = Number(pump) ? 1 : 0;
+        const ex = await env.DB.prepare(`SELECT project FROM commands WHERE project = 'areca'`).first();
+        if (ex) await env.DB.prepare(`UPDATE commands SET pump = ?, updated_at = ? WHERE project = 'areca'`).bind(val, Date.now()).run();
+        else await env.DB.prepare(`INSERT INTO commands (project, pump, gas_cut, updated_at) VALUES ('areca', ?, 0, ?)`).bind(val, Date.now()).run();
+        return json({ ok: true, pump: val });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
     // ---------- Reverse geocode ----------
     if (path === "/api/reverse-geocode" && method === "GET") {
       const lat = url.searchParams.get("lat");
@@ -480,128 +554,225 @@ export default {
           sensorList = r.results || [];
         }
 
-        const systemPrompt = `You are an expert Arduino/ESP8266 firmware engineer.
-Generate a complete, compilable Arduino sketch (.ino) for an ESP8266 board (Wemos D1 R2).
+        const REF_SKETCH = [
+"/* ===== REFERENCE SKETCH — copy this structure exactly ===== */",
+"#include <ESP8266WiFi.h>",
+"#include <ESP8266HTTPClient.h>",
+"#include <WiFiClientSecure.h>",
+"#include <EEPROM.h>",
+"#include <ArduinoJson.h>",
+"#include <vector>",
+"#include <map>",
+"",
+"const char* WORKER_BASE = \"https://arecanet.msiddhanthjain.workers.dev\";",
+"#define EEPROM_SIZE 512",
+"#define EEPROM_MAGIC 0xA5",
+"#define MAX_NETWORKS 4",
+"#define EE_OFF_CLAIMED 202",
+"#define EE_OFF_PAIR    203",
+"#define EE_OFF_TOKEN   235",
+"#define EE_OFF_DEVICE_ID 300",
+"#define EE_STR_LEN 32",
+"",
+"struct Network { char ssid[32]; char pass[64]; };",
+"struct SensorCfg { String type; String label; String pin; };",
+"std::vector<SensorCfg> sensorList;",
+"String deviceId = \"\";",
+"String deviceToken = \"\";",
+"String pairCode = \"\";",
+"bool claimed = false;",
+"bool demoMode = false;",
+"unsigned long lastReport = 0;",
+"unsigned long lastCmdPoll = 0;",
+"unsigned long lastStun = 0;",
+"int lastPingMs = 0;",
+"String publicIp = \"\";",
+"",
+"int parsePin(String p) {",
+"  p.trim(); p.toUpperCase();",
+"  if (p == \"A0\") return A0;",
+"  if (p.startsWith(\"D\")) return p.substring(1).toInt();",
+"  return p.toInt();",
+"}",
+"",
+"void loadSensorList(JsonArray arr) {",
+"  sensorList.clear();",
+"  for (JsonObject s : arr) {",
+"    SensorCfg c;",
+"    c.type = String((const char*)(s[\"sensor_type\"] | \"\"));",
+"    c.label = String((const char*)(s[\"label\"] | \"\"));",
+"    c.pin = String((const char*)(s[\"pin\"] | \"\"));",
+"    sensorList.push_back(c);",
+"  }",
+"}",
+"",
+"void setup() {",
+"  Serial.begin(115200);",
+"  EEPROM.begin(EEPROM_SIZE);",
+"  // manual clear if magic missing (NEVER EEPROM.format() on ESP8266)",
+"  if (EEPROM.read(0) != EEPROM_MAGIC) {",
+"    for (int i = 0; i < EEPROM_SIZE; i++) EEPROM.write(i, 0);",
+"    EEPROM.write(0, EEPROM_MAGIC);",
+"    EEPROM.commit();",
+"  }",
+"  WiFi.setPhyMode(WIFI_PHY_MODE_11G);",
+"  WiFi.setSleepMode(WIFI_NONE_SLEEP);",
+"  WiFi.begin(\"SSID\", \"PASS\");",
+"  unsigned long t0 = millis();",
+"  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(200);",
+"  runStun();",
+"  registerDevice();",
+"  fetchConfig();",
+"}",
+"",
+"void loop() {",
+"  pollSerial();",
+"  if (millis() - lastReport >= 2000) {",
+"    lastReport = millis();",
+"    reportTelemetry();",
+"  }",
+"  if (millis() - lastCmdPoll >= 2000) {",
+"    lastCmdPoll = millis();",
+"    pollCommands();",
+"  }",
+"  if (millis() - lastStun >= 30000) { lastStun = millis(); runStun(); }",
+"}",
+"",
+"void reportTelemetry() {",
+"  // build sensors[] dynamically from sensorList — see driver table",
+"  DynamicJsonDocument doc(4096);",
+"  doc[\"device_id\"] = deviceId;",
+"  doc[\"wifi_ssid\"] = WiFi.SSID();",
+"  doc[\"ip\"] = WiFi.localIP().toString();",
+"  doc[\"public_ip\"] = publicIp;",
+"  JsonArray arr = doc.createNestedArray(\"sensors\");",
+"  for (auto &s : sensorList) {",
+"    JsonObject o = arr.createNestedObject();",
+"    o[\"type\"] = s.type;",
+"    o[\"label\"] = s.label;",
+"    // switch on s.type — soil_probe/ldr/rain_analog/mq* => analogRead(parsePin(s.pin))",
+"    // dht11/dht22 => temp + raw{temp,hum}",
+"    // relay/led/buzzer => digitalRead(parsePin(s.pin))?1:0",
+"    // servo => last angle",
+"    // gps => top-level lat/lon",
+"  }",
+"  // two-step ping measurement",
+"  unsigned long t0 = millis();",
+"  // ... HTTP POST to /api/report/generic ...",
+"  lastPingMs = (int)(millis() - t0);",
+"  // then send ping_ms in a second small POST? No — measure BEFORE building doc is wrong.",
+"  // Correct: build doc WITHOUT ping_ms, measure POST, ping_ms shows up next cycle.",
+"}",
+"",
+"void pollCommands() {",
+"  // GET /api/device/commands?device_id=...",
+"  // for each: execute(); POST /api/device/command-result",
+"  // if command == reboot: POST result FIRST, then ESP.restart()",
+"}",
+"",
+"String executeCommand(String cmd, String args) {",
+"  if (cmd == \"reboot\") return \"__REBOOT__\";",
+"  if (cmd == \"status\") return \"ok\";",
+"  if (cmd == \"ping\") return \"pong\";",
+"  if (cmd == \"demo\") { demoMode = (args.indexOf(\"on\") >= 0); return demoMode ? \"demo on\" : \"demo off\"; }",
+"  if (cmd == \"relay\") return \"relay \" + args;",
+"  return \"unknown\";",
+"}",
+"",
+"void pollSerial() {",
+"  if (!Serial.available()) return;",
+"  String line = Serial.readStringUntil('\\n'); line.trim();",
+"  if (line == \"/help\") Serial.println(\"/id /register /pair /status /ping /reboot /demo /list\");",
+"  else if (line == \"/id\") Serial.println(deviceId);",
+"  else if (line == \"/demo\") { demoMode = !demoMode; Serial.println(demoMode ? \"demo on\" : \"demo off\"); }",
+"  // etc",
+"}",
+"/* ===== END REFERENCE ===== */"
+].join("\n");
 
-WORKER_BASE = "https://arecanet.msiddhanthjain.workers.dev"
+        const systemPrompt = "You are an expert Arduino/ESP8266 firmware engineer.\n" +
+"Generate a complete, compilable Arduino sketch (.ino) for an ESP8266 board (Wemos D1 R2).\n\n" +
+"WORKER_BASE = \"https://arecanet.msiddhanthjain.workers.dev\"\n\n" +
+"## Endpoints (exact)\n" +
+"- POST  /api/device/register     body: {\"device_id\":\"...\",\"project\":\"areca\"|\"lpg\",\"ip\":\"...\"}    returns: {\"ok\":true,\"pair_code\":\"XXXXXX\",\"claimed\":false,\"device_token\":\"...\",\"role\":\"parent\",\"parent_id\":\"\"}\n" +
+"- GET   /api/device/config?device_id=<id>    returns: {\"ok\":true,\"project\":\"areca\",\"role\":\"parent\",\"parent_id\":\"\",\"claimed\":true,\"sensors\":[{\"id\":1,\"sensor_type\":\"soil_probe\",\"label\":\"Deep\",\"pin\":\"A0\",\"config\":\"\"},...]}\n" +
+"- POST  /api/report/generic      body: {\"device_id\":\"...\",\"ip\":\"...\",\"wifi_ssid\":\"...\",\"ping_ms\":42,\"public_ip\":\"...\",\"sensors\":[{\"type\":\"soil_probe\",\"label\":\"Deep\",\"value\":512},{\"type\":\"dht11\",\"label\":\"Ambient\",\"value\":29.2,\"raw\":{\"temp\":29.2,\"hum\":64.0}}]}    returns: {\"ok\":true,\"ts\":...,\"commands\":{\"pump\":0}} or {\"commands\":{\"gas_cut\":0}}\n" +
+"- GET   /api/device/commands?device_id=<id>    returns: {\"ok\":true,\"commands\":[{\"id\":123,\"command\":\"reboot\",\"args\":\"\"}]}\n" +
+"- POST  /api/device/command-result    body: {\"id\":123,\"status\":\"done\",\"result\":\"...\"}   returns: {\"ok\":true}\n" +
+"- POST  /api/device/log    body: {\"device_id\":\"...\",\"line\":\"...\"}\n\n" +
+"## Device\n" +
+"- device_id: " + deviceId + "   (hardcode as const char* DEVICE_ID)\n" +
+"- device_type: " + deviceType + "   (project sent to Worker: \"areca\" or \"lpg\")\n" +
+"- connection: " + connection + "   (wifi | cellular | satellite | radio)\n" +
+"- sensors configured (" + sensorList.length + "):\n" +
+sensorList.map(function(s){ return "  - type=" + s.sensor_type + " label=\"" + s.label + "\" pin=" + (s.pin || "auto") + " config=" + (s.config || ""); }).join("\n") + "\n\n" +
+"## Sensor driver reference — read and format value per type\n" +
+"- soil_probe (analog)    => analogRead(pin)  => value: 0..1023\n" +
+"- ldr (analog)           => analogRead(pin)  => value: 0..1023\n" +
+"- rain_analog (analog)   => analogRead(pin)  => value: 0..1023\n" +
+"- mq5/mq7/mq2 (analog)   => analogRead(pin)  => value: 0..1023\n" +
+"- dht11/dht22 (digital)  => dht.readTemperature()/readHumidity() => value = temp, raw = {\"temp\":T,\"hum\":H}\n" +
+"- rain_digital (digital) => digitalRead(pin) ? 1023 : 0\n" +
+"- relay (control)        => value = pump/gas_cut state from Worker response (0/1); GPIO pin output\n" +
+"- servo (control)        => value = angle (0..180); command \"servo N\" sets angle\n" +
+"- buzzer (control)       => value = 0/1\n" +
+"- led_red / led_green    => value = 0/1\n" +
+"- gps (serial, D5/D6)    => TinyGPSPlus via SoftwareSerial; send as two extra top-level fields in the payload: \"lat\":12.914,\"lon\":74.856\n\n" +
+"## EEPROM layout (use these exact offsets)\n" +
+"- 0        : EEPROM_MAGIC (0xA5)\n" +
+"- 1        : netCount (uint8)\n" +
+"- 2..201   : Network networks[4] — struct Network { char ssid[32]; char pass[64]; } (50 bytes each)\n" +
+"- 300..331 : DEVICE_ID string (32 bytes, null-terminated)\n" +
+"- 202      : claimed flag (0/1)\n" +
+"- 203..234 : pairCode string (32 bytes)\n" +
+"- 235..266 : deviceToken string (32 bytes)\n\n" +
+"## Required sketch structure\n" +
+"1. setup()\n" +
+"   - Serial.begin(115200)\n" +
+"   - EEPROM.begin(512)\n" +
+"   - Load networks; if first boot (magic missing), write magic + generate 6-char device ID at offset 300\n" +
+"   - WiFi connect with 15s timeout, setPhyMode(WIFI_PHY_MODE_11G), setSleepMode(WIFI_NONE_SLEEP)\n" +
+"   - If no networks saved: ask for SSID + pass via Serial, save to EEPROM\n" +
+"   - POST /api/device/register  => store pair_code, device_token\n" +
+"   - GET  /api/device/config    => load sensors[] into RAM\n" +
+"   - Print pair code to Serial if not claimed\n" +
+"2. loop()\n" +
+"   - pollSerial(): commands /register, /switch, /list, /pair, /ping, /status, /reboot, /clear, /help\n" +
+"   - every 2000ms: readSensors() => build sensors[] => POST /api/report/generic with ping_ms = round-trip ms\n" +
+"   - parse response.commands => drive relay/servo\n" +
+"   - every 2000ms: GET /api/device/commands => for each: execute => POST /api/device/command-result\n" +
+"   - reboot command: POST result FIRST, THEN ESP.restart()\n\n" +
+"## Sensor read rule\n" +
+"The sketch must handle sensors dynamically — for each entry in the fetched sensors[] array, switch on sensor_type:\n" +
+"  if      (type == \"soil_probe\")   { v = analogRead(pinNum); addSensor(type,label,v,null); }\n" +
+"  else if (type == \"dht11\" || type == \"dht22\") { float t=dht.readTemperature(), h=dht.readHumidity(); if(!isnan(t)&&!isnan(h)) addSensor(type,label,t,{\"temp\":t,\"hum\":h}); }\n" +
+"  else if (type == \"relay\")        { addSensor(type,label, digitalRead(pinNum)?1:0, null); }\n" +
+"  ...etc\n\n" +
+"Pin parsing: accept \"A0\"->A0, \"D4\"->4, \"4\"->4. Store pin as a numeric GPIO.\n\n" +
+"## Rules — strict\n" +
+"- Output ONLY the complete .ino file. NO markdown fences, NO explanation text before or after.\n" +
+"- Must include: #include <ESP8266WiFi.h>, <ESP8266HTTPClient.h>, <WiFiClientSecure.h>, <EEPROM.h>, <ArduinoJson.h>, <vector>, <map>\n" +
+"- Conditionally include: <DHT.h> if any dht sensor; <Wire.h> + <LiquidCrystal_I2C.h> if LCD; <Servo.h> if any servo; <TinyGPSPlus.h> + <SoftwareSerial.h> if gps\n" +
+"- Use WiFiClientSecure with client.setInsecure()\n" +
+"- NEVER use EEPROM.format() — does NOT exist on ESP8266. Use a manual loop to clear.\n" +
+"- DynamicJsonDocument(4096) — NOT 2048\n" +
+"- ping_ms: two-step measurement — build doc WITHOUT ping_ms, POST, measure elapsed, send ping_ms in NEXT report cycle (or accept that ping_ms is one cycle behind; two-step is required to avoid stale value)\n" +
+"- Sensor types for relay/controls: use \"relay\" — NOT \"pump\" or \"gas_cut\" (those are command fields, not sensor types)\n" +
+"- DEMO MODE mandatory: /demo serial command toggles demoMode; \"demo on|off\" HTTP command sets it; when on, emit sinusoidal fake values per sensor type; print \"DEMO: label=value\" to Serial; RAM only (not EEPROM)\n" +
+"- Use Serial.print() / println() — NOT Serial.printf() (non-standard on ESP8266)\n" +
+"- Commands to support: \"reboot\", \"status\", \"ping\", \"pair\", \"list\", \"wifi-scan\", \"relay on\", \"relay off\", \"servo N\", \"pump 1\", \"pump 0\", \"gas_cut 1\", \"gas_cut 0\", \"demo on\", \"demo off\"\n" +
+"- DHT: guard with isnan(); skip the sensor reading on NaN instead of sending junk\n" +
+"- GPS: SoftwareSerial(D5, D6) — D5=RX, D6=TX; TinyGPSPlus gps.encode(nano.read()) each loop; include lat/lon in payload only when valid\n" +
+"- STUN: implement via WiFiUDP against stun.l.google.com:19302 (parse XOR-MAPPED-ADDRESS) for public_ip\n" +
+"- relay/servo commands arrive BOTH via /api/device/commands (web) AND as the 'commands' field in /api/report/generic response — handle both\n" +
+"- If connection == \"cellular\": note in comments that TinyGSM would replace WiFiClient; keep WiFi path working anyway so the sketch compiles today\n" +
+"- Max ~500 lines. Must compile on ESP8266 Arduino Core 3.1.2 with only the libraries listed above.\n" +
+"- Start the file with a comment header: /* Generated by ArecaNet AI · device=" + deviceId + " · " + deviceType + " · " + connection + " */\n\n" +
+"## REFERENCE SKETCH — copy this structure, fill in the sensor loop from the rules above\n" +
+REF_SKETCH;
 
-## Endpoints (exact)
-- POST  /api/device/register     body: {"device_id":"...","project":"areca|"lpg","ip":"..."}    returns: {"ok":true,"pair_code":"XXXXXX","claimed":false,"device_token":"...","role":"parent","parent_id":""}
-- GET   /api/device/config?device_id=<id>    returns: {"ok":true,"project":"areca","role":"parent","parent_id":"","claimed":true,"sensors":[{"id":1,"sensor_type":"soil_probe","label":"Deep","pin":"A0","config":""},...]}
-- POST  /api/report/generic      body: {"device_id":"...","ip":"...","wifi_ssid":"...","ping_ms":42,"public_ip":"...","sensors":[{"type":"soil_probe","label":"Deep","value":512},{"type":"dht11","label":"Ambient","value":29.2,"raw":{"temp":29.2,"hum":64.0}}]}    returns: {"ok":true,"ts":...,"commands":{"pump":0}} or {"ok":true,"ts":...,"commands":{"gas_cut":0}}
-- GET   /api/device/commands?device_id=<id>    returns: {"ok":true,"commands":[{"id":123,"command":"reboot","args":""}]}
-- POST  /api/device/command-result    body: {"id":123,"status":"done","result":"..."}   returns: {"ok":true}
-- POST  /api/device/log    body: {"device_id":"...","line":"..."}
-
-## Device
-- device_id: ${deviceId}   (already known — hardcode as String DEVICE_ID)
-- device_type: ${deviceType}   (project sent to Worker: "areca" or "lpg")
-- connection: ${connection}   (wifi | cellular | satellite | radio)
-- sensors configured (${sensorList.length}):
-${sensorList.map(s => `  - type=${s.sensor_type} label="${s.label}" pin=${s.pin || "auto"} config=${s.config || ""}`).join("\n")}
-
-## Sensor driver reference — read and format value per type
-- soil_probe (analog)    → analogRead(pin)  → value: 0..1023
-- ldr (analog)           → analogRead(pin)  → value: 0..1023
-- rain_analog (analog)   → analogRead(pin)  → value: 0..1023
-- mq5/mq7/mq2 (analog)   → analogRead(pin)  → value: 0..1023
-- dht11/dht22 (digital)  → dht.readTemperature()/readHumidity() → value = temp, raw = {"temp":T,"hum":H}
-- rain_digital (digital) → digitalRead(pin) ? 1023 : 0
-- relay (control)        → value = pump/gas_cut state from Worker response (0/1); GPIO pin output
-- servo (control)        → value = angle (0..180); command "servo N" sets angle
-- buzzer (control)       → value = 0/1
-- led_red / led_green    → value = 0/1
-- gps (serial, D5/D6)    → TinyGPSPlus via SoftwareSerial; send as two extra top-level fields in the payload: "lat":12.914,"lon":74.856
-
-## EEPROM layout (use these exact offsets)
-- 0        : EEPROM_MAGIC (0xA5)
-- 1        : netCount (uint8)
-- 2..201   : Network networks[4] — struct Network { char ssid[32]; char pass[64]; } (50 bytes each)
-- 300..331 : DEVICE_ID string (32 bytes, null-terminated)
-- 202      : claimed flag (0/1)
-- 203..234 : pairCode string (32 bytes)
-- 235..266 : deviceToken string (32 bytes)
-
-## Required sketch structure
-1. setup()
-   - Serial.begin(115200)
-   - EEPROM.begin(512)
-   - Load networks; if first boot (magic missing), write magic + generate 6-char device ID at offset 300
-   - WiFi connect with 15s timeout, setPhyMode(WIFI_PHY_MODE_11G), setSleepMode(WIFI_NONE_SLEEP)
-   - If no networks saved: ask for SSID + pass via Serial, save to EEPROM
-   - POST /api/device/register  → store pair_code, device_token
-   - GET  /api/device/config    → load sensors[] into RAM
-   - Print pair code to Serial if not claimed
-2. loop()
-   - pollSerial(): commands /register, /switch, /list, /pair, /ping, /status, /reboot, /clear, /help
-   - every 2000ms: readSensors() → build sensors[] → POST /api/report/generic with ping_ms = round-trip ms
-   - parse response.commands → drive relay/servo
-   - every 2000ms: GET /api/device/commands → for each: execute → POST /api/device/command-result
-   - reboot command: POST result FIRST, THEN ESP.restart()
-
-## Sensor read rule
-The sketch must handle sensors dynamically — for each entry in the fetched sensors[] array, switch on sensor_type:
-  if      (type == "soil_probe")   { v = analogRead(pinNum); addSensor(type,label,v,null); }
-  else if (type == "dht11" || type == "dht22") { float t=dht.readTemperature(), h=dht.readHumidity(); if(!isnan(t)&&!isnan(h)) addSensor(type,label,t,{"temp":t,"hum":h}); }
-  else if (type == "relay")        { addSensor(type,label, digitalRead(pinNum)?1:0, null); }
-  ...etc
-
-Pin parsing: accept "A0"→A0, "D4"→4, "4"→4. Store pin as a numeric GPIO.
-
-## Rules — strict
-- Output ONLY the complete .ino file. NO markdown fences, NO explanation text before or after.
-- Must include: #include <ESP8266WiFi.h>, <ESP8266HTTPClient.h>, <WiFiClientSecure.h>, <EEPROM.h>
-- Conditionally include: <DHT.h> if any dht sensor; <Wire.h> + <LiquidCrystal_I2C.h> if LCD; <Servo.h> if any servo; <TinyGPSPlus.h> + <SoftwareSerial.h> if gps
-- Use WiFiClientSecure with client.setInsecure()
-- Commands to support: "reboot", "status", "ping", "pair", "list", "wifi-scan", "relay on", "relay off", "servo N", "pump 1", "pump 0", "gas_cut 1", "gas_cut 0"
-- DHT: guard with isnan(); skip the sensor reading on NaN instead of sending junk
-- GPS: SoftwareSerial(D5, D6) — D5=RX, D6=TX; TinyGPSPlus gps.encode(nano.read()) each loop; include lat/lon in payload only when valid
-- ping_ms: measure via millis() around the POST call
-- public_ip: implement STUN via WiFiUDP against stun.l.google.com:19302 (parse XOR-MAPPED-ADDRESS) — optional but preferred
-- relay/servo commands arrive BOTH via /api/device/commands (web) AND as the 'commands' field in /api/report/generic response — handle both
-- If connection == "cellular": note in comments that TinyGSM would replace WiFiClient; keep WiFi path working anyway so the sketch compiles today
-- Max ~500 lines. Must compile on ESP8266 Arduino Core 3.1.2 with only the libraries listed above.
-- Start the file with a comment header: /* Generated by ArecaNet AI · device=${deviceId} · ${deviceType} · ${connection} */`;
-
-        const userPrompt = `Generate the complete .ino firmware for device ${deviceId} (${deviceType}, ${connection}) with the sensors listed in the system prompt.
-
-Reference skeleton to follow (fill in the sensor-switch part from the system prompt's rules):
-
-// ----- constants -----
-const char* WORKER_BASE = "https://arecanet.msiddhanthjain.workers.dev";
-const char* DEVICE_ID   = "${deviceId}";
-const char* PROJECT     = "${deviceType}";
-#define EEPROM_SIZE 512
-#define EEPROM_MAGIC 0xA5
-#define MAX_NETWORKS 4
-#define EE_OFF_CLAIMED 202
-#define EE_OFF_PAIR    203
-#define EE_OFF_TOKEN   235
-#define EE_OFF_DEVICE_ID 300
-#define EE_STR_LEN 32
-
-// ----- main loop shape -----
-void loop() {
-  pollSerial();
-  if (millis() - lastReport >= 2000) {
-    lastReport = millis();
-    sensors_out = "";
-    for (auto &s : sensorList) {
-      switch on s.sensor_type — read pin, append to payload
-    }
-    unsigned long t0 = millis();
-    int code = http.POST(payload);
-    unsigned long ping = millis() - t0;
-    parse response.commands → digitalWrite(relayPin, state) / servo.write(angle)
-  }
-  if (millis() - lastCmdPoll >= 2000) {
-    GET /api/device/commands → for each: execute → POST /api/device/command-result
-    if (result == "__REBOOT__") { ESP.restart(); }
-  }
-}
-
-Fill in the dynamic sensor loop from the sensors[] config fetched from /api/device/config.
-Do NOT hardcode sensors — always loop over the fetched sensorList.`;
+        const userPrompt = "Generate the complete .ino firmware for device " + deviceId + " (" + deviceType + ", " + connection + ") with the sensors listed in the system prompt.\n\n" +
+"Follow the REFERENCE SKETCH structure exactly. Fill in the dynamic sensor loop from the sensors[] config fetched from /api/device/config. Do NOT hardcode sensors — always loop over the fetched sensorList.";
 
         const groqRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
           method: "POST",
@@ -1134,7 +1305,7 @@ const DASHBOARD_HTML = [
   '        let displayVal = sr.value;',
   '        let raw = null;',
   '        try { raw = sr.raw ? JSON.parse(sr.raw) : null; } catch {}',
-  '        if (raw && sr.sensor_type === "dht11" || sr.sensor_type === "dht22") {',
+  '        if (raw && (sr.sensor_type === "dht11" || sr.sensor_type === "dht22")) {',
   '          displayVal = raw.temp != null ? raw.temp.toFixed(1) + "°C / " + (raw.hum || 0).toFixed(0) + "%" : sr.value;',
   '        } else if (sr.sensor_type === "relay" || sr.sensor_type === "led_red" || sr.sensor_type === "led_green" || sr.sensor_type === "buzzer") {',
   '          displayVal = sr.value ? "ON" : "OFF";',
@@ -1203,7 +1374,7 @@ const DASHBOARD_HTML = [
   '        "<button class=\\"ghost small\\" onclick=\\"openAiModal(\\x27" + id + "\\x27)\\">AI Firmware</button>" +',
   '      "</div>" +',
   '    "</div>" +',
-  '    "<div class=\\"device-kv\\">" +',
+  '    "<div class=\\"device-kv\\" id=\\"kv-" + id + "\\">" +',
   '      "<span>Role</span><b>" + role + "</b>" +',
   '      "<span>Parent</span><b>" + parentInfo + "</b>" +',
   '      "<span>WiFi SSID</span><b>" + (d.wifi_ssid || "—") + "</b>" +',
