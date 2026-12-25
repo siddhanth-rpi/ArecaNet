@@ -1,255 +1,1085 @@
+// ============================================================
+// ArecaNet / GasGuard — full system + AI firmware with validation
+// ============================================================
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
-    const m = request.method;
+    const method = request.method;
 
-    if (m === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    if (method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    if (path === "/api/ping" && method === "GET") return json({ ok: true, ts: Date.now() });
 
-    if (path === "/api/ping") return json({ ok: true, ts: Date.now() });
-
-    // ---------- AREAC NET REPORT ----------
-    if (path === "/api/report/areca" && m === "POST") {
+    // ---------- ADMIN ----------
+    if (path === "/api/admin/setup" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
-        const d = await request.json();
-        const ts = Date.now();
-        await env.DB.prepare(
-          `UPDATE areca_live SET
-            s1=?, s2=?, s3=?,
-            dht_ok=?, temp=?, hum=?,
-            ldr_ok=?, ldr=?,
-            rain_ok=?, rain=?,
-            tank_ok=?, pump=?, ts=?
-           WHERE id=1`
-        ).bind(
-          Number(d.s1) || 0, Number(d.s2) || 0, Number(d.s3) || 0,
-          Number(d.dht_ok) || 0, Number(d.temp) || 0, Number(d.hum) || 0,
-          Number(d.ldr_ok) || 0, Number(d.ldr) || 0,
-          Number(d.rain_ok) || 0, Number(d.rain) || 0,
-          Number(d.tank_ok) || 0, Number(d.pump) || 0, ts
-        ).run();
+        const { username, password } = await request.json();
+        if (!username || !password) return json({ ok: false, error: "missing fields" }, 400);
+        const ex = await env.DB.prepare(`SELECT id FROM users WHERE username = ?`).bind(username).first();
+        if (ex) return json({ ok: false, error: "user exists" }, 409);
+        const hash = await hashPassword(password);
+        await env.DB.prepare(`INSERT INTO users (username, password_hash, is_admin, created_at) VALUES (?, ?, 1, ?)`).bind(username, hash, Date.now()).run();
+        return json({ ok: true, username, is_admin: 1 });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
 
-        await env.DB.prepare(
-          `INSERT INTO areca_history (s1, temp, hum, tank_ok, pump, ts) VALUES (?,?,?,?,?,?)`
-        ).bind(Number(d.s1) || 0, Number(d.temp) || 0, Number(d.hum) || 0, Number(d.tank_ok) || 0, Number(d.pump) || 0, ts).run();
+    // ---------- AUTH ----------
+    if (path === "/api/auth/signup" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      try {
+        const { username, password } = await request.json();
+        if (!username || !password) return json({ ok: false, error: "missing" }, 400);
+        if (username.length < 3) return json({ ok: false, error: "username too short" }, 400);
+        if (password.length < 6) return json({ ok: false, error: "password too short" }, 400);
+        const ex = await env.DB.prepare(`SELECT id FROM users WHERE username = ?`).bind(username).first();
+        if (ex) return json({ ok: false, error: "username taken" }, 409);
+        const hash = await hashPassword(password);
+        await env.DB.prepare(`INSERT INTO users (username, password_hash, is_admin, created_at) VALUES (?, ?, 0, ?)`).bind(username, hash, Date.now()).run();
+        const user = await env.DB.prepare(`SELECT id, username, is_admin FROM users WHERE username = ?`).bind(username).first();
+        const token = randomHex(32); const now = Date.now();
+        await env.DB.prepare(`INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)`).bind(token, user.id, now, now + 1000*60*60*24*30).run();
+        return json({ ok: true, token, user: { id: user.id, username: user.username, is_admin: !!user.is_admin } });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
 
-        // pump safety: if tank empty, force pump off
-        if (Number(d.tank_ok) === 0) {
-          await env.DB.prepare(`UPDATE areca_live SET pump=0 WHERE id=1`).run();
+    if (path === "/api/auth/login" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      try {
+        const { username, password } = await request.json();
+        if (!username || !password) return json({ ok: false, error: "missing" }, 400);
+        const user = await env.DB.prepare(`SELECT id, username, password_hash, is_admin FROM users WHERE username = ?`).bind(username).first();
+        if (!user) return json({ ok: false, error: "invalid credentials" }, 401);
+        const ok = await verifyPassword(password, user.password_hash);
+        if (!ok) return json({ ok: false, error: "invalid credentials" }, 401);
+        const token = randomHex(32); const now = Date.now();
+        await env.DB.prepare(`INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)`).bind(token, user.id, now, now + 1000*60*60*24*30).run();
+        return json({ ok: true, token, user: { id: user.id, username: user.username, is_admin: !!user.is_admin } });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    if (path === "/api/auth/logout" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      try {
+        const token = bearer(request);
+        if (token) await env.DB.prepare(`DELETE FROM sessions WHERE token = ?`).bind(token).run();
+        return json({ ok: true });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    if (path === "/api/auth/me" && method === "GET") {
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      return json({ ok: true, user: { id: u.id, username: u.username, is_admin: !!u.is_admin }, demo_lpg: !!u.demo_lpg });
+    }
+
+    // ---------- DEVICE REGISTER / CLAIM ----------
+    if (path === "/api/device/register" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      try {
+        const { device_id, project, ip, public_ip, wifi_ssid } = await request.json();
+        if (!device_id || !project) return json({ ok: false, error: "missing fields" }, 400);
+        const now = Date.now();
+        let row = await env.DB.prepare(`SELECT * FROM devices WHERE device_id = ?`).bind(device_id).first();
+        if (!row) {
+          const code = generatePairCode();
+          const token = randomHex(24);
+          await env.DB.prepare(
+            `INSERT INTO devices (device_id, project, pair_code, claimed, device_token, ip_address, public_ip, wifi_ssid, last_seen, created_at, role, parent_id)
+             VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 'parent', '')`
+          ).bind(device_id, project, code, token, ip || "", public_ip || "", wifi_ssid || "", now, now).run();
+          row = { pair_code: code, claimed: 0, device_token: token, role: 'parent', parent_id: '' };
+        } else {
+          await env.DB.prepare(
+            `UPDATE devices SET ip_address = ?, public_ip = COALESCE(NULLIF(?, ''), public_ip), wifi_ssid = COALESCE(NULLIF(?, ''), wifi_ssid), last_seen = ? WHERE id = ?`
+          ).bind(ip || row.ip_address, public_ip || "", wifi_ssid || "", now, row.id).run();
         }
-        return json({ ok: true, ts });
+        return json({ ok: true, pair_code: row.pair_code, claimed: !!row.claimed, device_token: row.device_token, role: row.role || "parent", parent_id: row.parent_id || "" });
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- LPG REPORT ----------
-    if (path === "/api/report/lpg" && m === "POST") {
+    if (path === "/api/device/claim" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const { pair_code } = await request.json();
+        if (!pair_code) return json({ ok: false, error: "missing pair_code" }, 400);
+        const row = await env.DB.prepare(`SELECT id, claimed FROM devices WHERE pair_code = ?`).bind(pair_code.toUpperCase()).first();
+        if (!row) return json({ ok: false, error: "invalid pair code" }, 404);
+        if (row.claimed) return json({ ok: false, error: "already claimed" }, 409);
+        await env.DB.prepare(`UPDATE devices SET claimed = 1, owner_id = ?, last_seen = ? WHERE id = ?`).bind(u.id, Date.now(), row.id).run();
+        return json({ ok: true });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    // ---------- DEVICES LIST ----------
+    if (path === "/api/devices" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        let rows;
+        if (u.is_admin) {
+          const r = await env.DB.prepare(
+            `SELECT d.id, d.device_id, d.project, d.claimed, d.ip_address, d.public_ip, d.ping_ms,
+                    d.last_seen, d.created_at, d.lat, d.lon, d.role, d.parent_id, d.wifi_ssid, u.username AS owner
+             FROM devices d LEFT JOIN users u ON d.owner_id = u.id ORDER BY d.id DESC`
+          ).all();
+          rows = r.results || [];
+        } else {
+          const r = await env.DB.prepare(
+            `SELECT id, device_id, project, claimed, ip_address, public_ip, ping_ms,
+                    last_seen, created_at, lat, lon, role, parent_id, wifi_ssid
+             FROM devices WHERE owner_id = ? ORDER BY id DESC`
+          ).bind(u.id).all();
+          rows = r.results || [];
+        }
+        return json({ ok: true, devices: rows });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    // ---------- DEVICE ROLE ----------
+    if (path === "/api/device/role" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const { device_id, role, parent_id } = await request.json();
+        if (!device_id || !role) return json({ ok: false, error: "missing fields" }, 400);
+        if (role !== "parent" && role !== "child") return json({ ok: false, error: "bad role" }, 400);
+        const row = await env.DB.prepare(`SELECT id, owner_id FROM devices WHERE device_id = ?`).bind(device_id).first();
+        if (!row) return json({ ok: false, error: "device not found" }, 404);
+        if (!u.is_admin && row.owner_id !== u.id) return json({ ok: false, error: "forbidden" }, 403);
+        await env.DB.prepare(`UPDATE devices SET role = ?, parent_id = ? WHERE device_id = ?`).bind(role, role === "child" ? (parent_id || "") : "", device_id).run();
+        return json({ ok: true, device_id, role, parent_id: parent_id || "" });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    // ---------- DEVICE CONFIG ----------
+    if (path === "/api/device/config" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const deviceId = url.searchParams.get("device_id") || "";
+      if (!deviceId) return json({ ok: false, error: "missing device_id" }, 400);
+      try {
+        const row = await env.DB.prepare(`SELECT device_id, project, role, parent_id, claimed FROM devices WHERE device_id = ?`).bind(deviceId).first();
+        if (!row) return json({ ok: false, error: "not registered" }, 404);
+        const { results } = await env.DB.prepare(`SELECT id, sensor_type, label, pin, config FROM device_sensors WHERE device_id = ? ORDER BY id ASC`).bind(deviceId).all();
+        return json({ ok: true, ...row, sensors: results || [] });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    // ---------- SENSOR CATALOG / DEVICE SENSORS ----------
+    if (path === "/api/sensor-catalog" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      try {
+        const { results } = await env.DB.prepare(`SELECT type, label, category, unit, project FROM sensor_catalog ORDER BY label`).all();
+        return json({ ok: true, catalog: results || [] });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    if (path === "/api/device/sensors" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      const deviceId = url.searchParams.get("device_id") || "";
+      try {
+        const { results } = await env.DB.prepare(`SELECT id, device_id, sensor_type, label, pin, config, created_at FROM device_sensors WHERE device_id = ? ORDER BY id ASC`).bind(deviceId).all();
+        return json({ ok: true, sensors: results || [] });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    if (path === "/api/device/sensors" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const { device_id, sensor_type, label, pin, config } = await request.json();
+        if (!device_id || !sensor_type) return json({ ok: false, error: "missing fields" }, 400);
+        const cat = await env.DB.prepare(`SELECT type FROM sensor_catalog WHERE type = ?`).bind(sensor_type).first();
+        if (!cat) return json({ ok: false, error: "unknown sensor_type" }, 400);
+        await env.DB.prepare(
+          `INSERT INTO device_sensors (device_id, sensor_type, label, pin, config, created_at) VALUES (?, ?, ?, ?, ?, ?)`
+        ).bind(device_id, sensor_type, label || sensor_type, pin || "", config || "", Date.now()).run();
+        return json({ ok: true });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    if (path.startsWith("/api/device/sensors/") && method === "DELETE") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      const id = path.split("/").pop();
+      try {
+        await env.DB.prepare(`DELETE FROM device_sensors WHERE id = ?`).bind(id).run();
+        return json({ ok: true });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    // ---------- SENSOR READINGS ----------
+    if (path === "/api/sensor-readings/latest" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const deviceId = url.searchParams.get("device_id") || "";
+      if (!deviceId) return json({ ok: false, error: "missing device_id" }, 400);
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT sr.sensor_type, sr.label, sr.value, sr.raw, sr.ts
+           FROM sensor_readings sr WHERE sr.device_id = ?
+           AND sr.id IN (SELECT MAX(id) FROM sensor_readings WHERE device_id = ? GROUP BY sensor_type, label)
+           ORDER BY sr.label`
+        ).bind(deviceId, deviceId).all();
+        return json({ ok: true, readings: results || [] });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    if (path === "/api/sensor-readings/project" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      const project = (url.searchParams.get("project") || "areca").toLowerCase();
+      try {
+        const devs = await env.DB.prepare(
+          u.is_admin
+            ? `SELECT device_id FROM devices WHERE project = ?`
+            : `SELECT device_id FROM devices WHERE project = ? AND owner_id = ?`
+        ).bind(...(u.is_admin ? [project] : [project, u.id])).all();
+        const ids = (devs.results || []).map(d => d.device_id);
+        if (ids.length === 0) return json({ ok: true, devices: [] });
+        const out = [];
+        for (const did of ids) {
+          const { results } = await env.DB.prepare(
+            `SELECT sr.sensor_type, sr.label, sr.value, sr.raw, sr.ts
+             FROM sensor_readings sr WHERE sr.device_id = ?
+             AND sr.id IN (SELECT MAX(id) FROM sensor_readings WHERE device_id = ? GROUP BY sensor_type, label)
+             ORDER BY sr.label`
+          ).bind(did, did).all();
+          out.push({ device_id: did, readings: results || [] });
+        }
+        return json({ ok: true, devices: out });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    if (path === "/api/sensor-readings/history" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const deviceId = url.searchParams.get("device_id") || "";
+      const sensorType = url.searchParams.get("sensor_type") || "";
+      const label = url.searchParams.get("label") || "";
+      const limit = Math.min(100, Number(url.searchParams.get("limit")) || 30);
+      try {
+        const { results } = await env.DB.prepare(
+          `SELECT value, raw, ts FROM sensor_readings WHERE device_id = ? AND sensor_type = ? AND label = ? ORDER BY ts DESC LIMIT ?`
+        ).bind(deviceId, sensorType, label, limit).all();
+        return json({ ok: true, history: (results || []).reverse() });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    // ---------- GENERIC REPORT ----------
+    if (path === "/api/report/generic" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
       try {
         const d = await request.json();
+        const deviceId = d.device_id || "";
+        if (!deviceId || !Array.isArray(d.sensors)) return json({ ok: false, error: "missing device_id or sensors[]" }, 400);
         const ts = Date.now();
+        const ping_ms = Number(d.ping_ms) || 0;
+        const public_ip = d.public_ip || "";
         await env.DB.prepare(
-          `UPDATE lpg_live SET
-            mq5_ok=?, mq5=?,
-            mq7_ok=?, mq7=?,
-            dht_ok=?, temp=?, hum=?,
-            servo=?, alarm=?, ts=?
-           WHERE id=1`
-        ).bind(
-          Number(d.mq5_ok) || 0, Number(d.mq5) || 0,
-          Number(d.mq7_ok) || 0, Number(d.mq7) || 0,
-          Number(d.dht_ok) || 0, Number(d.temp) || 0, Number(d.hum) || 0,
-          Number(d.servo) || 0, Number(d.alarm) || 0, ts
-        ).run();
-
-        await env.DB.prepare(
-          `INSERT INTO lpg_history (mq5, mq7, alarm, ts) VALUES (?,?,?,?)`
-        ).bind(Number(d.mq5) || 0, Number(d.mq7) || 0, Number(d.alarm) || 0, ts).run();
-
-        return json({ ok: true, ts });
+          `UPDATE devices SET last_seen = ?, ip_address = ?, public_ip = COALESCE(NULLIF(?, ''), public_ip), ping_ms = ?, wifi_ssid = COALESCE(NULLIF(?, ''), wifi_ssid) WHERE device_id = ?`
+        ).bind(ts, d.ip || "", public_ip, ping_ms, d.wifi_ssid || "", deviceId).run();
+        if (d.lat && d.lon) await env.DB.prepare(`UPDATE devices SET lat = ?, lon = ? WHERE device_id = ?`).bind(Number(d.lat), Number(d.lon), deviceId).run();
+        for (const s of d.sensors) {
+          if (!s.type) continue;
+          await env.DB.prepare(
+            `INSERT INTO sensor_readings (device_id, sensor_type, label, value, raw, ts) VALUES (?, ?, ?, ?, ?, ?)`
+          ).bind(deviceId, s.type, s.label || s.type, Number(s.value) || 0, s.raw ? JSON.stringify(s.raw) : "", ts).run();
+        }
+        const dev = await env.DB.prepare(`SELECT project FROM devices WHERE device_id = ?`).bind(deviceId).first();
+        const project = dev?.project || "areca";
+        const cmd = project === "lpg"
+          ? await env.DB.prepare(`SELECT gas_cut FROM commands WHERE project = 'lpg'`).first()
+          : await env.DB.prepare(`SELECT pump FROM commands WHERE project = 'areca'`).first();
+        return json({ ok: true, ts, device_id: deviceId, commands: project === "lpg" ? { gas_cut: cmd ? Number(cmd.gas_cut) : 0 } : { pump: cmd ? Number(cmd.pump) : 0 } });
       } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- LATEST ----------
-    if (path === "/api/latest/lpg") {
-      const row = await env.DB.prepare(`SELECT * FROM lpg_live WHERE id=1`).first();
-      if (row && row.demo === 1) {
-        return json({
-          mq5_ok: 1, mq5: 940, mq7_ok: 1, mq7: 860,
-          dht_ok: 1, temp: 41.5, hum: 22.0,
-          servo: 1, alarm: 1, demo: 1, ts: Date.now(),
-          history: []
-        });
-      }
-      const hist = await env.DB.prepare(`SELECT * FROM lpg_history ORDER BY id DESC LIMIT 30`).all();
-      return json({ ...(row || {}), history: (hist.results || []).reverse() });
-    }
-    if (path === "/api/latest/lpg") {
-      const row = await env.DB.prepare(`SELECT * FROM lpg_live WHERE id=1`).first();
-      if (row && row.demo === 1) {
-        return json({
-          mq5_ok: 1, mq5: 940, mq7_ok: 1, mq7: 860,
-          dht_ok: 1, temp: 41.5, hum: 22.0,
-          servo: 1, alarm: 1, demo: 1, ts: Date.now(),
-          history: []
-        });
-      }
-      const hist = await env.DB.prepare(`SELECT * FROM lpg_history ORDER BY id DESC LIMIT 30`).all();
-      return json({ ...(row || {}), history: (hist.results || []).reverse() });
+    // ---------- LEGACY REPORT ----------
+    if (path === "/api/report" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      try {
+        const d = await request.json();
+        const project = (d.project || "areca").toLowerCase();
+        const ts = Date.now();
+        if (project === "lpg") {
+          await env.DB.prepare(`INSERT INTO lpg_readings (mq5, mq7, red_led, green_led, buzzer, fan, alarm, temp, hum, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
+            Number(d.mq5) || 0, Number(d.mq7) || 0, Number(d.red_led) || 0, Number(d.green_led) || 0,
+            Number(d.buzzer) || 0, Number(d.fan) || 0, Number(d.alarm) || 0, Number(d.temp) || 0, Number(d.hum) || 0, ts
+          ).run();
+          const cmd = await env.DB.prepare(`SELECT gas_cut FROM commands WHERE project = 'lpg'`).first();
+          return json({ ok: true, project: "lpg", ts, gas_cut: cmd ? Number(cmd.gas_cut) : 0 });
+        }
+        await env.DB.prepare(`INSERT INTO readings (s1, s2, s3, ldr, rain, temp, hum, ts, project) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
+          Number(d.s1) || 0, Number(d.s2) || 0, Number(d.s3) || 0,
+          Number(d.ldr) || 0, Number(d.rain) || 0, Number(d.temp) || 0, Number(d.hum) || 0, ts, "areca"
+        ).run();
+        const cmd = await env.DB.prepare(`SELECT pump FROM commands WHERE project = 'areca'`).first();
+        return json({ ok: true, project: "areca", ts, pump: cmd ? Number(cmd.pump) : 0 });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
     }
 
-    // ---------- DEMO toggle ----------
-    if (path === "/api/demo" && m === "POST") {
-      const { project, on } = await request.json();
-      if (project === "lpg") {
-        await env.DB.prepare(`UPDATE lpg_live SET demo=? WHERE id=1`).bind(on ? 1 : 0).run();
-      } else {
-        await env.DB.prepare(`UPDATE areca_live SET demo=? WHERE id=1`).bind(on ? 1 : 0).run();
-      }
-      return json({ ok: true });
+    // ---------- LEGACY LATEST / HISTORY ----------
+    if (path === "/api/latest" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const project = (url.searchParams.get("project") || "areca").toLowerCase();
+      try {
+        if (project === "lpg") {
+          const row = await env.DB.prepare(`SELECT mq5, mq7, red_led, green_led, buzzer, fan, alarm, temp, hum, ts FROM lpg_readings ORDER BY id DESC LIMIT 1`).first();
+          const cmd = await env.DB.prepare(`SELECT gas_cut FROM commands WHERE project = 'lpg'`).first();
+          return json({ ...(row || { mq5:0,mq7:0,red_led:0,green_led:0,buzzer:0,fan:0,alarm:0,temp:0,hum:0,ts:0 }), gas_cut: cmd ? Number(cmd.gas_cut) : 0 });
+        }
+        const row = await env.DB.prepare(`SELECT s1, s2, s3, ldr, rain, temp, hum, ts FROM readings WHERE project = 'areca' OR project IS NULL ORDER BY id DESC LIMIT 1`).first();
+        const cmd = await env.DB.prepare(`SELECT pump FROM commands WHERE project = 'areca'`).first();
+        return json({ ...(row || { s1:0,s2:0,s3:0,ldr:0,rain:0,temp:0,hum:0,ts:0 }), pump: cmd ? Number(cmd.pump) : 0 });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
-    // ---------- COMMAND (only pump / gas cut) ----------
-    if (path === "/api/cmd/pump" && m === "POST") {
-      const { state } = await request.json();
-      await env.DB.prepare(`UPDATE areca_live SET pump=? WHERE id=1`).bind(state ? 1 : 0).run();
-      return json({ ok: true });
+    if (path === "/api/history" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const project = (url.searchParams.get("project") || "areca").toLowerCase();
+      try {
+        if (project === "lpg") {
+          const { results } = await env.DB.prepare(`SELECT mq5, mq7, alarm, temp, hum, ts FROM lpg_readings ORDER BY id DESC LIMIT 30`).all();
+          return json((results || []).reverse());
+        }
+        const { results } = await env.DB.prepare(`SELECT s1, s2, s3, ldr, rain, temp, hum, ts FROM readings WHERE project = 'areca' OR project IS NULL ORDER BY id DESC LIMIT 30`).all();
+        return json((results || []).reverse());
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
-    if (path === "/api/cmd/gas" && m === "POST") {
-      const { state } = await request.json();
-      await env.DB.prepare(`UPDATE lpg_live SET servo=? WHERE id=1`).bind(state ? 1 : 0).run();
-      return json({ ok: true });
+
+    // ---------- COMMANDS ----------
+    if (path === "/api/device/command" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const { device_id, command, args } = await request.json();
+        if (!device_id || !command) return json({ ok: false, error: "missing fields" }, 400);
+        await env.DB.prepare(`INSERT INTO device_commands (device_id, command, args, status, created_at) VALUES (?, ?, ?, 'pending', ?)`).bind(device_id, command, args || "", Date.now()).run();
+        return json({ ok: true });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    if (path === "/api/device/commands" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const deviceId = url.searchParams.get("device_id") || "";
+      if (!deviceId) return json({ ok: false, error: "missing device_id" }, 400);
+      try {
+        await env.DB.prepare(`UPDATE device_commands SET status = 'done', result = 'no result (timeout)' WHERE status = 'in-flight' AND executed_at < ?`).bind(Date.now() - 60000).run();
+        const { results } = await env.DB.prepare(`SELECT id, command, args, created_at FROM device_commands WHERE device_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 5`).bind(deviceId).all();
+        const cmds = results || [];
+        for (const c of cmds) await env.DB.prepare(`UPDATE device_commands SET status = 'in-flight', executed_at = ? WHERE id = ?`).bind(Date.now(), c.id).run();
+        return json({ ok: true, commands: cmds });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    if (path === "/api/device/command-result" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      try {
+        const { id, result, status } = await request.json();
+        if (!id) return json({ ok: false, error: "missing id" }, 400);
+        await env.DB.prepare(`UPDATE device_commands SET status = ?, result = ?, executed_at = ? WHERE id = ?`).bind(status || "done", result || "", Date.now(), id).run();
+        return json({ ok: true });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    if (path === "/api/device/command-history" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      const deviceId = url.searchParams.get("device_id") || "";
+      try {
+        const { results } = await env.DB.prepare(`SELECT id, command, args, status, result, created_at, executed_at FROM device_commands WHERE device_id = ? ORDER BY id DESC LIMIT 40`).bind(deviceId).all();
+        return json({ ok: true, history: results || [] });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    if (path === "/api/device/log" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      try {
+        const { device_id, line } = await request.json();
+        if (!device_id || !line) return json({ ok: false, error: "missing fields" }, 400);
+        await env.DB.prepare(`INSERT INTO device_logs (device_id, line, ts) VALUES (?, ?, ?)`).bind(device_id, String(line).slice(0, 500), Date.now()).run();
+        return json({ ok: true });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    if (path === "/api/device/logs" && method === "GET") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      const deviceId = url.searchParams.get("device_id") || "";
+      try {
+        const { results } = await env.DB.prepare(`SELECT id, line, ts FROM device_logs WHERE device_id = ? ORDER BY id DESC LIMIT 100`).bind(deviceId).all();
+        return json({ ok: true, logs: (results || []).reverse() });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    // ---------- REVERSE GEOCODE ----------
+    if (path === "/api/reverse-geocode" && method === "GET") {
+      const lat = url.searchParams.get("lat");
+      const lon = url.searchParams.get("lon");
+      if (!lat || !lon) return json({ ok: false, error: "missing lat/lon" }, 400);
+      try {
+        const r = await fetch("https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=" + encodeURIComponent(lat) + "&longitude=" + encodeURIComponent(lon) + "&localityLanguage=en");
+        if (!r.ok) return json({ ok: false, error: "geocode failed" }, 502);
+        const g = await r.json();
+        return json({ ok: true, country: g.countryName || "", country_code: g.countryCode || "", state: g.principalSubdivision || "", city: g.city || g.locality || "", lat: Number(lat), lon: Number(lon) });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
+    }
+
+    // ---------- PUMP / GAS CUT ----------
+    if (path === "/api/gas-cut" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const { cut } = await request.json();
+        const v = Number(cut) ? 1 : 0; const ts = Date.now();
+        await env.DB.prepare(`INSERT INTO commands (project, gas_cut, updated_at) VALUES ('lpg', ?, ?) ON CONFLICT(project) DO UPDATE SET gas_cut = ?, updated_at = ?`).bind(v, ts, v, ts).run();
+        return json({ ok: true, gas_cut: v });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    if (path === "/api/pump" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const { pump } = await request.json();
+        const v = Number(pump) ? 1 : 0; const ts = Date.now();
+        await env.DB.prepare(`INSERT INTO commands (project, pump, updated_at) VALUES ('areca', ?, ?) ON CONFLICT(project) DO UPDATE SET pump = ?, updated_at = ?`).bind(v, ts, v, ts).run();
+        return json({ ok: true, pump: v });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    if (path === "/api/demo" && method === "POST") {
+      if (!env.DB) return json({ ok: false, error: "DB missing" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const { on } = await request.json();
+        const v = on ? 1 : 0; const ts = Date.now();
+        await env.DB.prepare(`UPDATE users SET demo_lpg = ? WHERE id = ?`).bind(v, u.id).run();
+        await env.DB.prepare(`INSERT INTO commands (project, gas_cut, updated_at) VALUES ('lpg', ?, ?) ON CONFLICT(project) DO UPDATE SET gas_cut = ?, updated_at = ?`).bind(v, ts, v, ts).run();
+        return json({ ok: true, demo_lpg: v, gas_cut: v });
+      } catch (e) { return json({ ok: false, error: e.message }, 400); }
+    }
+
+    // ---------- AI FIRMWARE GENERATOR (with validation) ----------
+    if (path === "/api/ai/generate-firmware" && method === "POST") {
+      if (!env.GROQ_API_KEY) return json({ ok: false, error: "GROQ_API_KEY not configured" }, 500);
+      const u = await currentUser(request, env);
+      if (!u) return json({ ok: false, error: "unauthorized" }, 401);
+      try {
+        const body = await request.json();
+        const deviceType = (body.device_type || "areca").toLowerCase();
+        const connection = (body.connection || "wifi").toLowerCase();
+        const deviceId = body.device_id || "";
+        if (!deviceId) return json({ ok: false, error: "missing device_id" }, 400);
+
+        let sensorList = Array.isArray(body.sensors) ? body.sensors : [];
+        if (sensorList.length === 0) {
+          const r = await env.DB.prepare(`SELECT sensor_type, label, pin, config FROM device_sensors WHERE device_id = ?`).bind(deviceId).all();
+          sensorList = r.results || [];
+        }
+
+        const systemPrompt = `You are a senior ESP8266 firmware engineer. Output ONLY a complete .ino file. No markdown. No prose.
+HARD RULES — every single one must be satisfied or the output is invalid:
+1. First line MUST be: #include <ESP8266WiFi.h>
+2. Must include: #include <ESP8266HTTPClient.h>, #include <WiFiClientSecure.h>, #include <EEPROM.h>, #include <ArduinoJson.h>, #include <vector>, #include <map>
+3. Must define: const char* WORKER_BASE = "https://arecanet.msiddhanthjain.workers.dev"; const char* DEVICE_ID = "${deviceId}"; const char* PROJECT = "${deviceType}";
+4. Must define setup() and loop().
+5. NEVER use: EEPROM.format(), Serial.printf(), String.c_str() on temporaries, digitalWrite(255,...), analogRead("A0") with string (must be integer pin).
+6. DynamicJsonDocument buffer sizes: 4096 for config and report, 256 for command result.
+7. EEPROM layout: magic at 0 (0xA5), netCount at 1, networks at 2 (50 bytes each), claimed at 202, pairCode 203, deviceToken 235, DEVICE_ID 300.
+8. Global: unsigned long lastPingMs = 0; in report payload put doc["ping_ms"] = lastPingMs; AFTER http.POST() set lastPingMs = millis() - t0;
+9. Must support /demo serial command: toggles bool demoMode; when on, skips sensor reads and sends plausible fake values (soil_probe 300-900 slow sine, dht temp 22-34 hum 45-80, relay/led toggles every 15s, mq5/mq7 100-900 with spikes, servo 0/90/180 cycling, rain_digital toggles every 30s, gps fixed 12.9141,74.8560). Print "DEMO: <label>=<value>" each cycle.
+10. Must include reboot safety: on "reboot" command, POST /api/device/command-result with status=done FIRST, then ESP.restart().
+11. Sensor loop must iterate over sensorList fetched from GET /api/device/config?device_id=DEVICE_ID. For each sensor use sensor_type + pin. If sensor read fails (isnan for DHT, or pin unavailable), skip that sensor in the payload — do NOT send garbage.
+12. Command polling: GET /api/device/commands?device_id=DEVICE_ID every 2s. Commands: "reboot","status","ping","relay on","relay off","servo N","pump 1","pump 0","gas_cut 1","gas_cut 0","demo on","demo off". Post results to /api/device/command-result.
+13. Payload to POST /api/report/generic: {"device_id":"...","ip":"...","wifi_ssid":"...","ping_ms":<number>,"public_ip":"...","sensors":[{"type":"...","label":"...","value":<number>,"raw":{...}}]}. raw only for dht (temp+hum).
+14. Max 600 lines. Must compile clean on ESP8266 Arduino Core 3.1.2.
+15. Sensors configured: ${sensorList.map(s => s.sensor_type + ":" + s.label + ":" + (s.pin || "auto")).join(", ") || "none — read from /api/device/config at runtime"}
+16. Must compile with ONLY these libraries: ESP8266WiFi, ESP8266HTTPClient, WiFiClientSecure, EEPROM, ArduinoJson, vector, map, plus conditionally DHT, Servo, TinyGPSPlus, SoftwareSerial, Wire, LiquidCrystal_I2C if any sensor needs them.
+17. Do NOT hardcode sensors — always fetch from /api/device/config at boot and iterate sensorList in loop().`;
+
+        const userPrompt = `Output the complete .ino for device ${deviceId} (${deviceType}, ${connection}).`;
+
+        const groqRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Authorization": `Bearer ${env.GROQ_API_KEY}` },
+          body: JSON.stringify({
+            model: "openai/gpt-oss-120b",
+            messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userPrompt }],
+            temperature: 0.2,
+            max_tokens: 8000,
+          }),
+        });
+
+        if (!groqRes.ok) {
+          const errText = await groqRes.text();
+          return json({ ok: false, error: "Groq API error: " + groqRes.status + " " + errText.slice(0, 200) }, 502);
+        }
+
+        const groqData = await groqRes.json();
+        let code = groqData?.choices?.[0]?.message?.content || "";
+        code = code.replace(/^```(?:ino|cpp|c\+\+)?\s*/i, "").replace(/```\s*$/i, "").trim();
+        if (!code) return json({ ok: false, error: "empty response from Groq" }, 502);
+
+        // ---------- VALIDATION ----------
+        const errors = [];
+        if (!code.includes("#include <ESP8266WiFi.h>")) errors.push("missing ESP8266WiFi include");
+        if (!code.includes("#include <ESP8266HTTPClient.h>")) errors.push("missing ESP8266HTTPClient include");
+        if (!code.includes("#include <WiFiClientSecure.h>")) errors.push("missing WiFiClientSecure include");
+        if (!code.includes("#include <EEPROM.h>")) errors.push("missing EEPROM include");
+        if (!code.includes("#include <ArduinoJson.h>")) errors.push("missing ArduinoJson include");
+        if (!code.includes("#include <vector>")) errors.push("missing vector include");
+        if (!code.includes("#include <map>")) errors.push("missing map include");
+        if (!code.includes("void setup()")) errors.push("missing setup()");
+        if (!code.includes("void loop()")) errors.push("missing loop()");
+        if (code.includes("EEPROM.format(")) errors.push("uses EEPROM.format() which does not exist on ESP8266");
+        if (code.includes("Serial.printf(")) errors.push("uses Serial.printf() — use Serial.print/println");
+        if (!code.includes(WORKER_BASE_SAFE)) errors.push("missing WORKER_BASE");
+        if (!code.includes(deviceId)) errors.push("missing DEVICE_ID string");
+        if (!code.includes("/api/report/generic")) errors.push("missing /api/report/generic call");
+        if (!code.includes("/api/device/config")) errors.push("missing /api/device/config call");
+        if (!code.includes("demoMode")) errors.push("missing demoMode");
+        if (!code.includes("ESP.restart()")) errors.push("missing reboot handling");
+        // check for common syntax breakage: unbalanced braces (rough)
+        const openBraces = (code.match(/\{/g) || []).length;
+        const closeBraces = (code.match(/\}/g) || []).length;
+        if (Math.abs(openBraces - closeBraces) > 3) errors.push("unbalanced braces (" + openBraces + " open / " + closeBraces + " close)");
+
+        if (errors.length > 0) {
+          return json({
+            ok: false,
+            error: "Generated firmware failed validation — not safe to run",
+            validation_errors: errors,
+            code_preview: code.slice(0, 500) + "..."
+          }, 422);
+        }
+
+        return json({ ok: true, device_id: deviceId, filename: `${deviceId}.ino`, code, validated: true });
+      } catch (e) { return json({ ok: false, error: e.message }, 500); }
     }
 
     // ---------- DASHBOARD ----------
     if (path === "/" || path === "/dashboard") {
-      return new Response(HTML, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+      return new Response(DASHBOARD_HTML, { headers: { "Content-Type": "text/html; charset=utf-8" } });
     }
 
     return new Response("Not found", { status: 404 });
-  }
+  },
 };
 
+// ============================================================
+// Helpers
+// ============================================================
 const CORS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type"
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
-function json(o, s = 200) {
-  return new Response(JSON.stringify(o), { status: s, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...CORS } });
+const WORKER_BASE_SAFE = "https://arecanet.msiddhanthjain.workers.dev";
+
+function json(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...CORS },
+  });
+}
+function randomHex(bytes) { const a = new Uint8Array(bytes); crypto.getRandomValues(a); return [...a].map(b => b.toString(16).padStart(2, "0")).join(""); }
+function generatePairCode() { const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; let out = ""; const a = new Uint8Array(6); crypto.getRandomValues(a); for (let i = 0; i < 6; i++) out += alphabet[a[i] % alphabet.length]; return out; }
+async function pbkdf2(password, saltHex, iterations, keyLen) {
+  const enc = new TextEncoder();
+  const pwKey = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const salt = hexToBytes(saltHex);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations, hash: "SHA-256" }, pwKey, keyLen * 8);
+  return bytesToHex(new Uint8Array(bits));
+}
+async function hashPassword(password) { const salt = randomHex(16); const iterations = 100000; const hash = await pbkdf2(password, salt, iterations, 32); return "pbkdf2$" + iterations + "$" + salt + "$" + hash; }
+async function verifyPassword(password, stored) { try { const p = stored.split("$"); if (p.length !== 4) return false; const hash = await pbkdf2(password, p[2], Number(p[1]), 32); return timingSafeEqual(hash, p[3]); } catch { return false; } }
+function timingSafeEqual(a, b) { if (a.length !== b.length) return false; let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0; }
+function hexToBytes(hex) { const out = new Uint8Array(hex.length / 2); for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16); return out; }
+function bytesToHex(bytes) { return [...bytes].map(b => b.toString(16).padStart(2, "0")).join(""); }
+function bearer(request) { const h = request.headers.get("Authorization") || ""; return h.startsWith("Bearer ") ? h.slice(7) : null; }
+async function currentUser(request, env) {
+  const token = bearer(request);
+  if (!token || !env.DB) return null;
+  const row = await env.DB.prepare(
+    `SELECT s.user_id, s.expires_at, u.username, u.is_admin, u.demo_lpg FROM sessions s JOIN users u ON s.user_id = u.id WHERE s.token = ?`
+  ).bind(token).first();
+  if (!row || row.expires_at < Date.now()) return null;
+  return { id: row.user_id, username: row.username, is_admin: !!row.is_admin, demo_lpg: !!row.demo_lpg };
 }
 
-const HTML = [
-'<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">',
-'<title>ArecaNet / GasGuard</title>',
-'<style>',
-':root{--bg:#0b1120;--card:#1e293b;--c2:#273449;--text:#e2e8f0;--mut:#94a3b8;--acc:#22d3ee;--good:#34d399;--warn:#fbbf24;--bad:#f87171;--org:#fb923c}',
-'*{box-sizing:border-box}body{margin:0;font-family:-apple-system,sans-serif;background:var(--bg);color:var(--text);padding:24px;max-width:1300px;margin:0 auto}',
-'header{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;flex-wrap:wrap;gap:12px}',
-'h1{font-size:24px;margin:0;font-weight:700}h1 span{color:var(--acc)}',
-'.pill{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--mut);background:var(--card);padding:6px 14px;border-radius:999px;border:1px solid var(--c2)}',
-'.dot{width:8px;height:8px;border-radius:50%;background:var(--mut)}',
-'.dot.live{background:var(--good);box-shadow:0 0 8px var(--good)}.dot.stale{background:var(--warn)}.dot.dead{background:var(--bad)}',
-'.tabs{display:flex;gap:8px;margin-bottom:16px}',
-'.tab{padding:8px 18px;border-radius:8px;background:var(--card);color:var(--mut);border:1px solid var(--c2);cursor:pointer;font-weight:600;font-size:13px}',
-'.tab.on{color:var(--text);border-color:var(--acc);background:var(--c2)}',
-'.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin-bottom:20px}',
-'.card{background:var(--card);border-radius:12px;padding:16px;border:1px solid var(--c2)}',
-'.card.off{opacity:0.45}',
-'.lbl{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px}',
-'.val{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums}',
-'.unit{font-size:13px;color:var(--mut);margin-left:3px;font-weight:400}',
-'.bar{height:5px;background:var(--c2);border-radius:3px;margin-top:10px;overflow:hidden}.bar>div{height:100%;background:var(--acc);width:0%;transition:width .3s}',
-'.banner{border-radius:14px;padding:20px;margin-bottom:20px;border:1px solid var(--c2);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:16px}',
-'.banner.safe{background:linear-gradient(135deg,#132a1f,#0b1120)}',
-'.banner.warn{background:linear-gradient(135deg,#3a2c0a,#0b1120);border-color:rgba(251,191,36,.4)}',
-'.banner.crit{background:linear-gradient(135deg,#450a0a,#0b1120);border-color:rgba(248,113,113,.6);animation:pulse 1s infinite}',
-'@keyframes pulse{50%{box-shadow:0 0 22px 4px rgba(248,113,113,.35)}}',
-'.banner h2{margin:0;font-size:26px;font-weight:800}',
-'.banner.safe h2{color:var(--good)}.banner.warn h2{color:var(--warn)}.banner.crit h2{color:var(--bad)}',
-'.bsub{font-size:13px;color:var(--mut);margin-top:4px}',
-'.panel{background:var(--card);border-radius:12px;padding:16px;border:1px solid var(--c2);margin-bottom:20px}',
-'.ptitle{font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.08em;margin-bottom:10px;font-weight:600}',
-'canvas{width:100%;height:180px;display:block}',
-'button{background:var(--acc);color:#0b1120;border:none;padding:10px 20px;border-radius:8px;font-weight:600;cursor:pointer;font-size:14px}',
-'button.danger{background:var(--bad);color:#fff}button.ok{background:var(--good);color:#0b1120}',
-'.ctrl{background:var(--card);border-radius:12px;padding:16px;border:1px solid var(--c2);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px}',
-'.hidden{display:none!important}',
-'</style></head><body>',
-'<header><h1 id="title">Areca<span>Net</span></h1>',
-'<div class="pill"><span class="dot" id="dot"></span><span id="status">waiting…</span></div></header>',
-'<div class="tabs"><div class="tab on" id="tabAreca">ArecaNet</div><div class="tab" id="tabLpg">GasGuard</div></div>',
+// ============================================================
+// DASHBOARD_HTML — full dynamic UI (auth, devices, sensors, AI)
+// ============================================================
+const DASHBOARD_HTML = [
+  '<!DOCTYPE html>',
+  '<html lang="en">',
+  '<head>',
+  '<meta charset="utf-8">',
+  '<meta name="viewport" content="width=device-width,initial-scale=1">',
+  '<title>ArecaNet / GasGuard</title>',
+  '<style>',
+  '  :root{--bg:#0b1120;--card:#1e293b;--c2:#273449;--text:#e2e8f0;--mut:#94a3b8;--acc:#22d3ee;--good:#34d399;--warn:#fbbf24;--bad:#f87171;--org:#fb923c;}',
+  '  *{box-sizing:border-box;}',
+  '  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);padding:24px;max-width:1400px;margin:0 auto;}',
+  '  header{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;flex-wrap:wrap;gap:12px;}',
+  '  h1{font-size:24px;margin:0;font-weight:700;}h1 span{color:var(--acc);}',
+  '  .pill{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--mut);background:var(--card);padding:6px 14px;border-radius:999px;border:1px solid var(--c2);}',
+  '  .dot{width:8px;height:8px;border-radius:50%;background:var(--mut);}',
+  '  .dot.live{background:var(--good);box-shadow:0 0 8px var(--good);}.dot.stale{background:var(--warn);}.dot.dead{background:var(--bad);}',
+  '  button{background:var(--acc);color:#0b1120;border:none;padding:10px 20px;border-radius:8px;font-weight:600;cursor:pointer;font-size:14px;}',
+  '  button:active{transform:scale(0.97);}button.danger{background:var(--bad);color:#fff;}button.ok{background:var(--good);color:#0b1120;}',
+  '  button.ghost{background:transparent;color:var(--mut);border:1px solid var(--c2);}button.ghost:hover{color:var(--text);border-color:var(--acc);}',
+  '  button.small{padding:6px 12px;font-size:12px;}',
+  '  input,select{width:100%;padding:12px;background:var(--c2);border:1px solid var(--c2);border-radius:8px;color:var(--text);font-size:14px;margin-bottom:10px;}',
+  '  input:focus,select:focus{outline:none;border-color:var(--acc);}',
+  '  .modal-backdrop{position:fixed;inset:0;background:rgba(11,17,32,0.85);display:flex;align-items:center;justify-content:center;z-index:100;}',
+  '  .modal-backdrop.hidden{display:none;}',
+  '  .modal{background:var(--card);border:1px solid var(--c2);border-radius:16px;padding:28px;max-width:520px;width:90%;max-height:90vh;overflow-y:auto;}',
+  '  .modal.wide{max-width:720px;}',
+  '  .modal h2{margin:0 0 8px;font-size:20px;}',
+  '  .modal p{color:var(--mut);font-size:14px;margin:0 0 20px;}',
+  '  .modal label{display:block;font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:0.06em;margin-bottom:4px;margin-top:12px;}',
+  '  .auth-panel{max-width:420px;margin:80px auto;background:var(--card);border:1px solid var(--c2);border-radius:16px;padding:28px;}',
+  '  .auth-panel h2{margin:0 0 18px;font-size:20px;}',
+  '  .auth-tabs{display:flex;gap:10px;margin-bottom:18px;}',
+  '  .auth-tab{flex:1;padding:10px;text-align:center;border-radius:8px;background:var(--c2);color:var(--mut);cursor:pointer;font-weight:600;font-size:14px;border:1px solid transparent;}',
+  '  .auth-tab.active{color:var(--text);border-color:var(--acc);}',
+  '  .tab-bar{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;}',
+  '  .tab-btn{padding:8px 16px;border-radius:8px;background:var(--card);color:var(--mut);border:1px solid var(--c2);cursor:pointer;font-weight:600;font-size:13px;}',
+  '  .tab-btn.active{color:var(--text);border-color:var(--acc);background:var(--c2);}',
+  '  .panel{background:var(--card);border-radius:12px;padding:18px;border:1px solid var(--c2);margin-bottom:24px;}',
+  '  .panel-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;}',
+  '  .panel-title{font-size:13px;font-weight:600;text-transform:uppercase;color:var(--mut);letter-spacing:0.06em;}',
+  '  .device-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:16px;}',
+  '  .device-card{background:var(--card);border:1px solid var(--c2);border-radius:12px;padding:16px;min-width:0;}',
+  '  .device-card h3{margin:0 0 4px;font-size:16px;display:flex;align-items:center;gap:8px;}',
+  '  .device-card .meta{color:var(--mut);font-size:12px;margin-bottom:8px;}',
+  '  .sensor-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-top:12px;}',
+  '  .sensor-card{background:var(--c2);border-radius:10px;padding:12px;border:1px solid transparent;}',
+  '  .sensor-card .s-label{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:0.06em;margin-bottom:4px;}',
+  '  .sensor-card .s-value{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;}',
+  '  .sensor-card .s-type{font-size:10px;color:var(--acc);margin-top:4px;font-family:monospace;}',
+  '  .device-kv{display:grid;grid-template-columns:110px 1fr;gap:4px 10px;font-size:12px;color:var(--mut);margin-top:8px;}',
+  '  .device-kv b{color:var(--text);font-weight:600;}',
+  '  .serial-console{background:#000;border:1px solid var(--c2);border-radius:8px;padding:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#34d399;max-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;}',
+  '  .serial-input-row{display:flex;gap:8px;margin-top:10px;}',
+  '  .serial-input-row input{flex:1;padding:10px;background:#000;border:1px solid var(--c2);border-radius:8px;color:#34d399;font-family:ui-monospace,monospace;font-size:12px;margin:0;}',
+  '  .cmd-quick{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;}',
+  '  .cmd-quick button{padding:6px 12px;font-size:12px;background:var(--c2);color:var(--text);border:1px solid var(--c2);border-radius:6px;cursor:pointer;}',
+  '  .cmd-quick button:hover{border-color:var(--acc);}',
+  '  .ping-wrap{display:flex;align-items:center;gap:16px;margin-top:12px;}',
+  '  .ping-gauge{width:160px;height:100px;}',
+  '  .ping-info{display:flex;flex-direction:column;gap:2px;}',
+  '  .ping-info .label{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:0.06em;}',
+  '  .ping-info .val{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums;}',
+  '  .ping-info .status{font-size:11px;font-weight:700;letter-spacing:0.08em;}',
+  '  .ping-info .status.ok{color:var(--good);}.ping-info .status.warn{color:var(--warn);}.ping-info .status.bad{color:var(--bad);}',
+  '  .sensor-row{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--c2);font-size:13px;}',
+  '  .sensor-row:last-child{border-bottom:none;}',
+  '  .sensor-row .tag{font-family:monospace;font-size:11px;color:var(--acc);background:rgba(34,211,238,0.1);padding:2px 6px;border-radius:4px;}',
+  '  pre.code{background:#000;color:#34d399;padding:14px;border-radius:8px;overflow-x:auto;font-family:ui-monospace,monospace;font-size:11px;max-height:400px;overflow-y:auto;white-space:pre;line-height:1.4;}',
+  '  .muted{color:var(--mut);font-size:12px;}',
+  '  .hidden{display:none !important;}',
+  '  @media (max-width:480px){.device-grid{grid-template-columns:1fr;}.modal{padding:20px;}}',
+  '</style>',
+  '</head>',
+  '<body>',
 
-'<div id="arecaView">',
-'<div class="banner safe" id="aBanner"><div><div class="bsub">IRRIGATION STATUS</div><h2 id="aTitle">SOIL OPTIMAL</h2><div class="bsub" id="aSub">Root zone wet — no action needed</div></div><div id="aTank" class="bsub">Tank: —</div></div>',
-'<div class="grid">',
-'<div class="card" id="cS1"><div class="lbl">Soil 15 cm</div><div class="val"><span id="s1">–</span><span class="unit">raw</span></div><div class="bar"><div id="s1b"></div></div></div>',
-'<div class="card" id="cS2"><div class="lbl">Soil 30 cm</div><div class="val"><span id="s2">–</span><span class="unit">raw</span></div><div class="bar"><div id="s2b"></div></div></div>',
-'<div class="card" id="cS3"><div class="lbl">Soil 45 cm (deep)</div><div class="val"><span id="s3">–</span><span class="unit">raw</span></div><div class="bar"><div id="s3b"></div></div></div>',
-'<div class="card" id="cTemp"><div class="lbl">Temperature</div><div class="val"><span id="temp">–</span><span class="unit">°C</span></div></div>',
-'<div class="card" id="cHum"><div class="lbl">Humidity</div><div class="val"><span id="hum">–</span><span class="unit">%</span></div></div>',
-'<div class="card" id="cLdr"><div class="lbl">Light</div><div class="val"><span id="ldr">–</span><span class="unit">raw</span></div><div class="bar"><div id="ldrb"></div></div></div>',
-'<div class="card" id="cRain"><div class="lbl">Rain</div><div class="val"><span id="rain">–</span><span class="unit">raw</span></div><div class="bar"><div id="rainb"></div></div></div>',
-'</div>',
-'<div class="panel"><div class="ptitle">Soil Moisture · last 30 readings</div><canvas id="aChart" width="1200" height="180"></canvas></div>',
-'<div class="ctrl"><div><div style="font-weight:600">Pump Control</div><div class="bsub">Manual override · auto-stops on low tank</div></div><div style="display:flex;gap:8px"><button id="pumpOn" class="ok">START PUMP</button><button id="pumpOff" class="danger">STOP PUMP</button></div></div>',
-'</div>',
+  // Project selector
+  '<div class="modal-backdrop hidden" id="selectorModal">',
+  '  <div class="modal">',
+  '    <h2>Choose Project</h2>',
+  '    <p>Which dashboard do you want to open?</p>',
+  '    <button class="ghost" style="width:100%;text-align:left;padding:16px;margin-bottom:10px;" data-project="areca"><b>ArecaNet Irrigation</b><br><span class="muted">Soil · DHT11 · LDR · Rain · Pump · GPS</span></button>',
+  '    <button class="ghost" style="width:100%;text-align:left;padding:16px;" data-project="lpg"><b>GasGuard — LPG Safety</b><br><span class="muted">MQ5 · MQ7 · DHT11 · Servo · Buzzer</span></button>',
+  '  </div>',
+  '</div>',
 
-'<div id="lpgView" class="hidden">',
-'<div class="banner safe" id="lBanner"><div><div class="bsub">SAFETY STATUS</div><h2 id="lTitle">ALL CLEAR</h2><div class="bsub" id="lSub">No gas detected</div></div><div id="lRisk" class="bsub">Risk: 0%</div></div>',
-'<div class="grid">',
-'<div class="card" id="cMq5"><div class="lbl">MQ-5 · LPG</div><div class="val"><span id="mq5">–</span><span class="unit">raw</span></div><div class="bar"><div id="mq5b"></div></div></div>',
-'<div class="card" id="cMq7"><div class="lbl">MQ-7 · CO</div><div class="val"><span id="mq7">–</span><span class="unit">raw</span></div><div class="bar"><div id="mq7b"></div></div></div>',
-'<div class="card" id="cLTemp"><div class="lbl">Temperature</div><div class="val"><span id="lTemp">–</span><span class="unit">°C</span></div></div>',
-'<div class="card" id="cLHum"><div class="lbl">Humidity</div><div class="val"><span id="lHum">–</span><span class="unit">%</span></div></div>',
-'</div>',
-'<div class="panel"><div class="ptitle">Gas concentration · last 30 readings</div><canvas id="lChart" width="1200" height="180"></canvas></div>',
-'<div class="ctrl"><div><div style="font-weight:600">Gas Valve (Servo)</div><div class="bsub" id="valveSub">Open</div></div><div style="display:flex;gap:8px"><button id="cutGas" class="danger">CUT GAS</button><button id="openGas" class="ok">OPEN VALVE</button></div></div>',
-'</div>',
+  // Pair modal
+  '<div class="modal-backdrop hidden" id="pairModal">',
+  '  <div class="modal">',
+  '    <h2>Add Device</h2>',
+  '    <p>Enter the pair code shown on the device serial monitor.</p>',
+  '    <input id="pairCode" placeholder="e.g. A7K3M9" maxlength="6" style="text-transform:uppercase;font-family:monospace;letter-spacing:0.1em;font-size:18px;">',
+  '    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">',
+  '      <button class="ghost" id="pairCancel">Cancel</button>',
+  '      <button id="pairBtn">Claim Device</button>',
+  '    </div>',
+  '  </div>',
+  '</div>',
 
-'<script>',
-'const $=i=>document.getElementById(i);',
-'let tab="areca";',
-'function setTab(t){tab=t;$("tabAreca").classList.toggle("on",t=="areca");$("tabLpg").classList.toggle("on",t=="lpg");$("arecaView").classList.toggle("hidden",t!="areca");$("lpgView").classList.toggle("hidden",t!="lpg");$("title").innerHTML=t=="lpg"?"Gas<span>Guard</span>":"Areca<span>Net</span>";poll()}',
-'$("tabAreca").onclick=()=>setTab("areca");$("tabLpg").onclick=()=>setTab("lpg");',
-'function setBar(id,v){$(id).style.width=Math.max(0,Math.min(100,v))+"%"}',
-'function chart(id,rows,series){const c=$(id),ctx=c.getContext("2d"),W=c.width,H=c.height;ctx.clearRect(0,0,W,H);if(!rows||rows.length<2){ctx.fillStyle="#64748b";ctx.font="13px sans-serif";ctx.textAlign="center";ctx.fillText("waiting for data…",W/2,H/2);return}const pL=36,pR=12,pT=12,pB=20,pW=W-pL-pR,pH=H-pT-pB;ctx.strokeStyle="#273449";for(let i=0;i<=4;i++){const y=pT+(pH/4)*i;ctx.beginPath();ctx.moveTo(pL,y);ctx.lineTo(W-pR,y);ctx.stroke();ctx.fillStyle="#64748b";ctx.font="10px sans-serif";ctx.textAlign="right";ctx.fillText(String(1023-Math.round(1023/4*i)),pL-6,y+3)}series.forEach(s=>{ctx.beginPath();ctx.strokeStyle=s.c;ctx.lineWidth=2;rows.forEach((r,i)=>{const x=pL+(pW/(rows.length-1))*i;const v=Math.min(1023,Math.max(0,Number(r[s.k])||0));const y=pT+pH-(v/1023)*pH;i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke()})}',
-'async function poll(){try{const url=tab=="areca"?"/api/latest/areca":"/api/latest/lpg";const d=await(await fetch(url)).json();',
-'  if(d.ts){const age=Math.floor((Date.now()-d.ts)/1000);$("dot").className="dot "+(age<10?"live":age<60?"stale":"dead");$("status").textContent=age<10?"live":age<60?age+"s ago":"no data"}',
-'  if(tab=="areca"){',
-'    if(d.s1!=null){$("s1").textContent=d.s1;$("s2").textContent=d.s2;$("s3").textContent=d.s3;setBar("s1b",d.s1/1023*100);setBar("s2b",d.s2/1023*100);setBar("s3b",d.s3/1023*100)}',
-'    $("cS1").classList.toggle("off",!d.s1&&!d.s2);',
-'    $("cTemp").classList.toggle("off",!d.dht_ok);$("cHum").classList.toggle("off",!d.dht_ok);',
-'    $("temp").textContent=d.dht_ok?d.temp.toFixed(1):"—";$("hum").textContent=d.dht_ok?d.hum.toFixed(0):"—";',
-'    $("cLdr").classList.toggle("off",!d.ldr_ok);$("ldr").textContent=d.ldr_ok?d.ldr:"—";setBar("ldrb",(d.ldr||0)/1023*100);',
-'    $("cRain").classList.toggle("off",!d.rain_ok);$("rain").textContent=d.rain_ok?d.rain:"—";setBar("rainb",(d.rain||0)/1023*100);',
-'    const tankBad=Number(d.tank_ok)===0;const rain=d.rain_ok&&d.rain<400;const deepDry=d.s3>600;const shallowDry=d.s1>600;',
-'    let cls="safe",t="SOIL OPTIMAL",sub="Root zone wet — no action needed";',
-'    if(!d.ts){cls="warn";t="AWAITING DATA";sub="Node not reporting yet"}',
-'    else if(tankBad){cls="crit";t="TANK EMPTY — PUMP LOCKED";sub="Refill water tank — system halted"}',
-'    else if(d.pump){cls="safe";t="PUMP RUNNING";sub="Irrigation active"}',
-'    else if(rain){cls="warn";t="RAIN DETECTED";sub="Irrigation suspended"}',
-'    else if(deepDry){cls="warn";t="DEEP ZONE DRY";sub="Irrigation recommended"}',
-'    else if(shallowDry){cls="warn";t="SURFACE DRYING";sub="Deep still wet"}',
-'    $("aBanner").className="banner "+cls;$("aTitle").textContent=t;$("aSub").textContent=sub;$("aTank").textContent="Tank: "+(tankBad?"EMPTY":"OK")+(d.pump?" · Pump ON":" · Pump OFF");',
-'    chart("aChart",d.history||[],[{k:"s1",c:"#22d3ee"},{k:"s2",c:"#34d399"},{k:"s3",c:"#fb923c"}])',
-'  }else{',
-'    if(d.mq5!=null){$("mq5").textContent=d.mq5;$("mq7").textContent=d.mq7;setBar("mq5b",d.mq5/1023*100);setBar("mq7b",d.mq7/1023*100)}',
-'    $("cMq5").classList.toggle("off",!d.mq5_ok);$("cMq7").classList.toggle("off",!d.mq7_ok);',
-'    $("cLTemp").classList.toggle("off",!d.dht_ok);$("cLHum").classList.toggle("off",!d.dht_ok);',
-'    $("lTemp").textContent=d.dht_ok?d.temp.toFixed(1):"—";$("lHum").textContent=d.dht_ok?d.hum.toFixed(0):"—";',
-'    const peak=Math.max(d.mq5||0,d.mq7||0),risk=Math.min(100,Math.round(peak/1023*100));',
-'    let cls="safe",t="ALL CLEAR",sub="No gas detected";',
-'    if(!d.ts){cls="warn";t="AWAITING DATA";sub="Node not reporting yet"}',
-'    else if(d.alarm){cls="crit";t="GAS LEAK DETECTED";sub="Alarm active — valve closing"}',
-'    else if(risk>=40){cls="warn";t="ELEVATED RISK";sub="Monitoring closely"}',
-'    $("lBanner").className="banner "+cls;$("lTitle").textContent=t;$("lSub").textContent=sub;$("lRisk").textContent="Risk: "+risk+"%";',
-'    $("valveSub").textContent=Number(d.servo)===1?"CLOSED (safe)":"OPEN";',
-'    chart("lChart",d.history||[],[{k:"mq5",c:"#22d3ee"},{k:"mq7",c:"#fbbf24"}])',
-'  }',
-'}catch(e){$("status").textContent="fetch error"}}',
-'$("pumpOn").onclick=async()=>{await fetch("/api/cmd/pump",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({state:1})});poll()};',
-'$("pumpOff").onclick=async()=>{await fetch("/api/cmd/pump",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({state:0})});poll()};',
-'$("cutGas").onclick=async()=>{await fetch("/api/cmd/gas",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({state:1})});poll()};',
-'$("openGas").onclick=async()=>{await fetch("/api/cmd/gas",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({state:0})});poll()};',
-'poll();setInterval(poll,1500);',
-'</script></body></html>'
+  // Role modal
+  '<div class="modal-backdrop hidden" id="roleModal">',
+  '  <div class="modal">',
+  '    <h2>Edit Device Role</h2>',
+  '    <p id="roleDeviceName" class="muted"></p>',
+  '    <label>Role</label>',
+  '    <select id="roleSelect"><option value="parent">Parent</option><option value="child">Child</option></select>',
+  '    <label>Parent device ID (only for child)</label>',
+  '    <input id="roleParent" placeholder="AG-XXXXXX">',
+  '    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">',
+  '      <button class="ghost" id="roleCancelBtn">Cancel</button>',
+  '      <button class="ok" id="roleSaveBtn">Save Role</button>',
+  '    </div>',
+  '  </div>',
+  '</div>',
+
+  // Sensors modal
+  '<div class="modal-backdrop hidden" id="sensorsModal">',
+  '  <div class="modal wide">',
+  '    <h2>Configure Sensors</h2>',
+  '    <p id="sensorsDeviceName" class="muted"></p>',
+  '    <div id="sensorsList" style="margin-bottom:16px;"></div>',
+  '    <div style="border-top:1px solid var(--c2);padding-top:16px;">',
+  '      <div class="panel-title" style="margin-bottom:10px;">Add Sensor</div>',
+  '      <label>Sensor type</label>',
+  '      <select id="newSensorType"></select>',
+  '      <label>Label (how it shows on dashboard)</label>',
+  '      <input id="newSensorLabel" placeholder="e.g. Deep probe, Ambient DHT, Pump relay">',
+  '      <label>Pin (optional)</label>',
+  '      <input id="newSensorPin" placeholder="e.g. A0, D4, D8">',
+  '      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">',
+  '        <button class="ghost" id="sensorsCloseBtn">Close</button>',
+  '        <button class="ok" id="addSensorBtn">Add Sensor</button>',
+  '      </div>',
+  '    </div>',
+  '  </div>',
+  '</div>',
+
+  // AI modal
+  '<div class="modal-backdrop hidden" id="aiModal">',
+  '  <div class="modal wide">',
+  '    <h2>AI Firmware Generator</h2>',
+  '    <p id="aiDeviceName" class="muted"></p>',
+  '    <div id="aiForm">',
+  '      <label>Device type</label>',
+  '      <select id="aiType"><option value="areca">Areca (Irrigation)</option><option value="lpg">GasGuard (LPG Safety)</option></select>',
+  '      <label>Connection type</label>',
+  '      <select id="aiConn"><option value="wifi">WiFi</option><option value="cellular">Cellular</option><option value="satellite">Satellite</option><option value="radio">Radio (LoRa)</option></select>',
+  '      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">',
+  '        <button class="ghost" id="aiCancelBtn">Cancel</button>',
+  '        <button class="ok" id="aiGenBtn">Generate .ino</button>',
+  '      </div>',
+  '    </div>',
+  '    <div id="aiOutput" class="hidden">',
+  '      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:16px;margin-bottom:8px;">',
+  '        <div class="panel-title" id="aiStatus">Generated Firmware</div>',
+  '        <button class="ok small" id="aiCopyBtn">Copy</button>',
+  '      </div>',
+  '      <pre class="code" id="aiCode"></pre>',
+  '      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">',
+  '        <button class="ghost" id="aiDoneBtn">Close</button>',
+  '      </div>',
+  '    </div>',
+  '  </div>',
+  '</div>',
+
+  // Auth
+  '<div class="auth-panel" id="authPanel">',
+  '  <h2>ArecaNet / GasGuard</h2>',
+  '  <div class="auth-tabs">',
+  '    <div class="auth-tab active" id="tabLogin">Sign in</div>',
+  '    <div class="auth-tab" id="tabSignup">New user</div>',
+  '  </div>',
+  '  <input id="u" placeholder="Username" autocomplete="username">',
+  '  <input id="p" type="password" placeholder="Password" autocomplete="current-password">',
+  '  <button id="authSubmit" style="width:100%;">Sign in</button>',
+  '</div>',
+
+  // App shell
+  '<div id="appShell" class="hidden">',
+  '  <header>',
+  '    <h1 id="title">Areca<span>Net</span></h1>',
+  '    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">',
+  '      <div class="pill"><span class="dot" id="dot"></span><span id="statusText">waiting…</span></div>',
+  '      <button class="ghost small" id="addDeviceBtn">+ Add Device</button>',
+  '      <button class="ghost small" id="switchBtn">Switch Project</button>',
+  '      <button class="ghost small" id="logoutBtn">Logout</button>',
+  '    </div>',
+  '  </header>',
+  '  <div class="tab-bar">',
+  '    <button class="tab-btn active" id="tabProject">Project</button>',
+  '    <button class="tab-btn" id="tabDevices">Devices</button>',
+  '  </div>',
+  '  <div id="projectView"><div id="projectDevices" class="device-grid"></div></div>',
+  '  <div id="devicesView" class="hidden">',
+  '    <div class="panel"><div class="panel-header"><div class="panel-title">All Devices</div></div><div id="devicesCards" class="device-grid"></div></div>',
+  '  </div>',
+  '</div>',
+
+  '<script>',
+  'const $=id=>document.getElementById(id);',
+  'let token=localStorage.getItem("arecanet_token")||"";',
+  'let me=null;',
+  'let currentProject=localStorage.getItem("arecanet_project")||"";',
+  'let authMode="login";',
+  'let currentTab="project";',
+  'let editingDevice="";',
+  'let configuringDevice="";',
+  'let aiDevice="";',
+  'let deviceState={};',
+  'let devicesInited="";',
+  'let catalog=[];',
+  'let lastConsoleHash={};',
+  'function show(id){$(id).classList.remove("hidden");}',
+  'function hide(id){$(id).classList.add("hidden");}',
+  'function api(path,opts={}){opts.headers=Object.assign({"Content-Type":"application/json"},opts.headers||{});if(token)opts.headers["Authorization"]="Bearer "+token;return fetch(path,opts).then(r=>r.json());}',
+  'function timeAgo(ts){if(!ts)return "never";const s=Math.floor((Date.now()-ts)/1000);if(s<60)return s+"s ago";if(s<3600)return Math.floor(s/60)+"m ago";if(s<86400)return Math.floor(s/3600)+"h ago";return Math.floor(s/86400)+"d ago";}',
+  '$("tabLogin").addEventListener("click",()=>setAuthMode("login"));',
+  '$("tabSignup").addEventListener("click",()=>setAuthMode("signup"));',
+  'function setAuthMode(m){authMode=m;$("tabLogin").classList.toggle("active",m==="login");$("tabSignup").classList.toggle("active",m==="signup");$("authSubmit").textContent=m==="login"?"Sign in":"Create account";}',
+  '$("authSubmit").addEventListener("click",async()=>{',
+  '  const username=$("u").value.trim();const password=$("p").value;',
+  '  if(!username||!password){alert("Enter credentials");return;}',
+  '  const ep=authMode==="login"?"/api/auth/login":"/api/auth/signup";',
+  '  const r=await api(ep,{method:"POST",body:JSON.stringify({username,password})});',
+  '  if(!r.ok){alert(r.error||"auth failed");return;}',
+  '  token=r.token;localStorage.setItem("arecanet_token",token);',
+  '  await refreshMe();',
+  '});',
+  '$("logoutBtn").addEventListener("click",async()=>{await api("/api/auth/logout",{method:"POST"});token="";localStorage.removeItem("arecanet_token");localStorage.removeItem("arecanet_project");location.reload();});',
+  'async function refreshMe(){',
+  '  if(!token){$("authPanel").style.display="block";$("appShell").classList.add("hidden");return false;}',
+  '  const r=await api("/api/auth/me");',
+  '  if(!r.ok){token="";localStorage.removeItem("arecanet_token");$("authPanel").style.display="block";$("appShell").classList.add("hidden");return false;}',
+  '  me=r.user;$("authPanel").style.display="none";$("appShell").classList.remove("hidden");',
+  '  await loadCatalog();',
+  '  if(!currentProject)show("selectorModal");else applyProject(currentProject);',
+  '  return true;',
+  '}',
+  'async function loadCatalog(){const r=await api("/api/sensor-catalog");if(r.ok)catalog=r.catalog||[];}',
+  '$("selectorModal").addEventListener("click",e=>{const btn=e.target.closest("[data-project]");if(!btn)return;currentProject=btn.dataset.project;localStorage.setItem("arecanet_project",currentProject);hide("selectorModal");applyProject(currentProject);});',
+  '$("switchBtn").addEventListener("click",()=>show("selectorModal"));',
+  'function applyProject(project){$("title").innerHTML=project==="lpg"?"Gas<span>Guard</span>":"Areca<span>Net</span>";setTab("project");}',
+  '$("tabProject").addEventListener("click",()=>setTab("project"));',
+  '$("tabDevices").addEventListener("click",()=>setTab("devices"));',
+  'function setTab(tab){currentTab=tab;$("tabProject").classList.toggle("active",tab==="project");$("tabDevices").classList.toggle("active",tab==="devices");$("projectView").classList.toggle("hidden",tab!=="project");$("devicesView").classList.toggle("hidden",tab!=="devices");if(tab==="project")loadProject();if(tab==="devices")loadDevices();}',
+  '$("addDeviceBtn").addEventListener("click",()=>show("pairModal"));',
+  '$("pairCancel").addEventListener("click",()=>hide("pairModal"));',
+  '$("pairBtn").addEventListener("click",async()=>{',
+  '  const code=$("pairCode").value.trim().toUpperCase();',
+  '  const r=await api("/api/device/claim",{method:"POST",body:JSON.stringify({pair_code:code})});',
+  '  if(!r.ok){alert(r.error||"claim failed");return;}',
+  '  hide("pairModal");$("pairCode").value="";alert("Device claimed! Configure sensors in Devices tab.");devicesInited="";setTab("devices");',
+  '});',
+  'window.openRoleModal=function(id,role,parent){editingDevice=id;$("roleDeviceName").textContent=id;$("roleSelect").value=role||"parent";$("roleParent").value=parent||"";show("roleModal");};',
+  '$("roleCancelBtn").addEventListener("click",()=>hide("roleModal"));',
+  '$("roleSaveBtn").addEventListener("click",async()=>{',
+  '  const role=$("roleSelect").value;const parent_id=$("roleParent").value.trim();',
+  '  const r=await api("/api/device/role",{method:"POST",body:JSON.stringify({device_id:editingDevice,role,parent_id})});',
+  '  if(!r.ok){alert(r.error||"role failed");return;}',
+  '  hide("roleModal");devicesInited="";loadDevices();if(currentTab==="project")loadProject();',
+  '});',
+  'window.openSensorsModal=async function(deviceId){',
+  '  configuringDevice=deviceId;$("sensorsDeviceName").textContent=deviceId;',
+  '  const sel=$("newSensorType");sel.innerHTML="";',
+  '  catalog.forEach(c=>{const opt=document.createElement("option");opt.value=c.type;opt.textContent=c.label+" ("+c.type+")";sel.appendChild(opt);});',
+  '  await refreshSensorsList();show("sensorsModal");',
+  '};',
+  'async function refreshSensorsList(){',
+  '  const r=await api("/api/device/sensors?device_id="+configuringDevice);',
+  '  const el=$("sensorsList");',
+  '  if(!r.ok||!r.sensors||r.sensors.length===0){el.innerHTML="<div class=\\"muted\\">No sensors configured. Add one below.</div>";return;}',
+  '  el.innerHTML="";',
+  '  r.sensors.forEach(s=>{',
+  '    const row=document.createElement("div");row.className="sensor-row";',
+  '    row.innerHTML="<div><b>"+(s.label||s.sensor_type)+"</b> <span class=\\"tag\\">"+s.sensor_type+"</span> <span class=\\"muted\\">pin "+(s.pin||"—")+"</span></div><button class=\\"ghost small\\" onclick=\\"removeSensor("+s.id+")\\">Remove</button>";',
+  '    el.appendChild(row);',
+  '  });',
+  '}',
+  'window.removeSensor=async function(id){await api("/api/device/sensors/"+id,{method:"DELETE"});await refreshSensorsList();};',
+  '$("addSensorBtn").addEventListener("click",async()=>{',
+  '  const sensor_type=$("newSensorType").value;',
+  '  const label=$("newSensorLabel").value.trim()||sensor_type;',
+  '  const pin=$("newSensorPin").value.trim();',
+  '  const r=await api("/api/device/sensors",{method:"POST",body:JSON.stringify({device_id:configuringDevice,sensor_type,label,pin})});',
+  '  if(!r.ok){alert(r.error||"failed");return;}',
+  '  $("newSensorLabel").value="";$("newSensorPin").value="";',
+  '  await refreshSensorsList();',
+  '});',
+  '$("sensorsCloseBtn").addEventListener("click",()=>{hide("sensorsModal");devicesInited="";loadDevices();});',
+  'window.openAiModal=function(deviceId){',
+  '  aiDevice=deviceId;$("aiDeviceName").textContent=deviceId;',
+  '  $("aiForm").classList.remove("hidden");$("aiOutput").classList.add("hidden");$("aiCode").textContent="";',
+  '  show("aiModal");',
+  '};',
+  '$("aiCancelBtn").addEventListener("click",()=>hide("aiModal"));',
+  '$("aiDoneBtn").addEventListener("click",()=>hide("aiModal"));',
+  '$("aiCopyBtn").addEventListener("click",()=>{const code=$("aiCode").textContent;navigator.clipboard.writeText(code).then(()=>{$("aiCopyBtn").textContent="Copied!";setTimeout(()=>$("aiCopyBtn").textContent="Copy",2000);});});',
+  '$("aiGenBtn").addEventListener("click",async()=>{',
+  '  const btn=$("aiGenBtn");btn.disabled=true;btn.textContent="Generating...";',
+  '  try{',
+  '    const r=await api("/api/ai/generate-firmware",{method:"POST",body:JSON.stringify({device_id:aiDevice,device_type:$("aiType").value,connection:$("aiConn").value})});',
+  '    if(!r.ok){',
+  '      let msg=r.error||"generation failed";',
+  '      if(r.validation_errors)msg+="\\n\\nValidation issues:\\n• "+r.validation_errors.join("\\n• ");',
+  '      alert(msg);return;',
+  '    }',
+  '    $("aiCode").textContent=r.code||"// empty response";',
+  '    $("aiStatus").textContent=r.validated?"Generated Firmware ✓ Validated":"Generated Firmware";',
+  '    $("aiForm").classList.add("hidden");$("aiOutput").classList.remove("hidden");',
+  '  }catch(e){alert("Error: "+e.message);}',
+  '  finally{btn.disabled=false;btn.textContent="Generate .ino";}',
+  '});',
+  'async function loadProject(){',
+  '  const wrap=$("projectDevices");',
+  '  const r=await api("/api/sensor-readings/project?project="+currentProject);',
+  '  if(!r.ok){wrap.innerHTML="<div class=\\"muted\\">Failed: "+(r.error||"unknown")+"</div>";return;}',
+  '  const devs=r.devices||[];',
+  '  if(devs.length===0){wrap.innerHTML="<div class=\\"muted\\">No devices yet. Add one from the Devices tab.</div>";return;}',
+  '  const devList=await api("/api/devices");',
+  '  const devMeta={};if(devList.ok)devList.devices.forEach(d=>devMeta[d.device_id]=d);',
+  '  wrap.innerHTML="";',
+  '  devs.forEach(dev=>{',
+  '    const meta=devMeta[dev.device_id]||{};',
+  '    const card=document.createElement("div");card.className="device-card";',
+  '    const seen=meta.last_seen||0;const ageSec=Math.floor((Date.now()-seen)/1000);',
+  '    const dotCls=ageSec<10?"live":ageSec<60?"stale":"dead";',
+  '    let html="<h3><span class=\\"dot "+dotCls+"\\"></span>"+dev.device_id+"</h3>";',
+  '    html+="<div class=\\"meta\\">"+(meta.role||"parent")+(meta.parent_id?" → "+meta.parent_id:"")+" · last seen "+timeAgo(seen)+(meta.ip_address?" · "+meta.ip_address:"")+"</div>";',
+  '    if(dev.readings&&dev.readings.length>0){',
+  '      html+="<div class=\\"sensor-grid\\">";',
+  '      dev.readings.forEach(sr=>{',
+  '        const cat=catalog.find(c=>c.type===sr.sensor_type);const unit=cat?cat.unit:"";',
+  '        let dv=sr.value;let raw=null;try{raw=sr.raw?JSON.parse(sr.raw):null;}catch{}',
+  '        if(raw&&(sr.sensor_type==="dht11"||sr.sensor_type==="dht22")){dv=raw.temp!=null?raw.temp.toFixed(1)+"°C / "+(raw.hum||0).toFixed(0)+"%":sr.value;}',
+  '        else if(sr.sensor_type==="relay"||sr.sensor_type==="led_red"||sr.sensor_type==="led_green"||sr.sensor_type==="buzzer"){dv=sr.value?"ON":"OFF";}',
+  '        else if(sr.sensor_type==="servo"){dv=sr.value+"°";}',
+  '        else if(sr.sensor_type==="rain_digital"){dv=sr.value?"WET":"DRY";}',
+  '        else if(sr.sensor_type==="gps"){if(raw&&raw.lat)dv=raw.lat.toFixed(4)+", "+raw.lon.toFixed(4);}',
+  '        html+="<div class=\\"sensor-card\\"><div class=\\"s-label\\">"+(sr.label||sr.sensor_type)+"</div><div class=\\"s-value\\">"+dv+"</div><div class=\\"s-type\\">"+sr.sensor_type+"</div></div>";',
+  '      });',
+  '      html+="</div>";',
+  '    }else{html+="<div class=\\"muted\\" style=\\"margin-top:12px;\\">No sensor data yet. Configure sensors in Devices tab.</div>";}',
+  '    card.innerHTML=html;wrap.appendChild(card);',
+  '  });',
+  '  const ages=devs.map(d=>Date.now()-(devMeta[d.device_id]?.last_seen||0));',
+  '  const age=ages.length?Math.min(...ages)/1000:9999;',
+  '  $("dot").className="dot "+(age<10?"live":age<60?"stale":"dead");',
+  '  $("statusText").textContent=age<10?"live":age<60?"stale ("+Math.floor(age)+"s)":"no data";',
+  '}',
+  'function drawPingGauge(canvasId,pingMs,isOnline){',
+  '  const c=document.getElementById(canvasId);if(!c)return;',
+  '  const ctx=c.getContext("2d");const W=c.width,H=c.height;ctx.clearRect(0,0,W,H);',
+  '  const cx=W/2,cy=H-8,r=Math.min(W,H*2)/2-14;const startAngle=Math.PI,endAngle=2*Math.PI;const maxMs=500;',
+  '  ctx.beginPath();ctx.arc(cx,cy,r,startAngle,endAngle);ctx.strokeStyle="#273449";ctx.lineWidth=10;ctx.stroke();',
+  '  if(!isOnline){',
+  '    ctx.beginPath();ctx.arc(cx,cy,r,startAngle,endAngle);ctx.strokeStyle="#f87171";ctx.lineWidth=6;ctx.stroke();',
+  '    const nx=cx+Math.cos(startAngle)*(r-6);const ny=cy+Math.sin(startAngle)*(r-6);',
+  '    ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(nx,ny);ctx.strokeStyle="#e2e8f0";ctx.lineWidth=2.5;ctx.lineCap="round";ctx.stroke();',
+  '    ctx.beginPath();ctx.arc(cx,cy,4,0,Math.PI*2);ctx.fillStyle="#e2e8f0";ctx.fill();',
+  '    ctx.fillStyle="#f87171";ctx.font="bold 10px sans-serif";ctx.textAlign="center";ctx.fillText("OFFLINE",cx,cy-14);',
+  '  }else{',
+  '    const segs=[{from:0,to:100,color:"#34d399"},{from:100,to:250,color:"#fbbf24"},{from:250,to:500,color:"#f87171"}];',
+  '    segs.forEach(s=>{const a0=startAngle+(s.from/maxMs)*Math.PI;const a1=startAngle+(s.to/maxMs)*Math.PI;ctx.beginPath();ctx.arc(cx,cy,r,a0,a1);ctx.strokeStyle=s.color;ctx.lineWidth=6;ctx.stroke();});',
+  '    const clamped=Math.min(maxMs,Math.max(0,pingMs||0));',
+  '    const needleAngle=startAngle+(clamped/maxMs)*Math.PI;',
+  '    const nx=cx+Math.cos(needleAngle)*(r-6);const ny=cy+Math.sin(needleAngle)*(r-6);',
+  '    ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(nx,ny);ctx.strokeStyle="#e2e8f0";ctx.lineWidth=2.5;ctx.lineCap="round";ctx.stroke();',
+  '    ctx.beginPath();ctx.arc(cx,cy,4,0,Math.PI*2);ctx.fillStyle="#e2e8f0";ctx.fill();',
+  '    ctx.fillStyle="#e2e8f0";ctx.font="bold 11px sans-serif";ctx.textAlign="center";ctx.fillText(Math.round(clamped)+" ms",cx,cy-14);',
+  '  }',
+  '  ctx.fillStyle="#94a3b8";ctx.font="9px sans-serif";ctx.textAlign="center";ctx.fillText("0",cx-r,cy+14);ctx.fillText("500",cx+r,cy+14);',
+  '}',
+  'function deviceCardHtml(d){',
+  '  const role=d.role||"parent";const parentInfo=role==="child"?(d.parent_id||"(unassigned)"):"—";',
+  '  const status=d.claimed?"CLAIMED":"UNCLAIMED";',
+  '  const loc=(d.lat&&d.lon)?(d.lat.toFixed(4)+", "+d.lon.toFixed(4)):"";',
+  '  const id=d.device_id;',
+  '  return(',
+  '    "<div style=\\"display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;\\">"+',
+  '      "<div><h3>"+id+"</h3><div class=\\"muted\\">"+d.project+" · "+status+(d.owner?" · owner:"+d.owner:"")+"</div></div>"+',
+  '      "<div style=\\"display:flex;gap:6px;flex-wrap:wrap;\\">"+',
+  '        "<button class=\\"ghost small\\" onclick=\\"openRoleModal(\\x27"+id+"\\x27,\\x27"+role+"\\x27,\\x27"+(d.parent_id||"")+"\\x27)\\">Role</button>"+',
+  '        "<button class=\\"ok small\\" onclick=\\"openSensorsModal(\\x27"+id+"\\x27)\\">Sensors</button>"+',
+  '        "<button class=\\"ghost small\\" onclick=\\"openAiModal(\\x27"+id+"\\x27)\\">AI Firmware</button>"+',
+  '      "</div>"+',
+  '    "</div>"+',
+  '    "<div class=\\"device-kv\\">"+',
+  '      "<span>Role</span><b>"+role+"</b>"+',
+  '      "<span>Parent</span><b>"+parentInfo+"</b>"+',
+  '      "<span>WiFi SSID</span><b>"+(d.wifi_ssid||"—")+"</b>"+',
+  '      "<span>Public IP</span><b>"+(d.public_ip||"—")+"</b>"+',
+  '      "<span>Internal IP</span><b>"+(d.ip_address||"—")+"</b>"+',
+  '      "<span>Last Online</span><b id=\\"seen-"+id+"\\">"+timeAgo(d.last_seen)+"</b>"+',
+  '      "<span>GPS</span><b id=\\"gps-"+id+"\\">"+(loc||"—")+"</b>"+',
+  '    "</div>"+',
+  '    "<div class=\\"ping-wrap\\"><canvas class=\\"ping-gauge\\" id=\\"ping-"+id+"\\" width=\\"160\\" height=\\"100\\"></canvas>"+',
+  '      "<div class=\\"ping-info\\"><div class=\\"label\\">Live Ping</div><div class=\\"val\\" id=\\"ping-val-"+id+"\\">— ms</div><div class=\\"status\\" id=\\"ping-st-"+id+"\\">OFFLINE</div></div></div>"+',
+  '    "<div class=\\"cmd-quick\\">"+',
+  '      "<button onclick=\\"sendCmd(\\x27"+id+"\\x27,\\x27status\\x27,\\x27\\x27)\\">status</button>"+',
+  '      "<button onclick=\\"sendCmd(\\x27"+id+"\\x27,\\x27ping\\x27,\\x27\\x27)\\">ping</button>"+',
+  '      "<button onclick=\\"sendCmd(\\x27"+id+"\\x27,\\x27pair\\x27,\\x27\\x27)\\">pair</button>"+',
+  '      "<button onclick=\\"sendCmd(\\x27"+id+"\\x27,\\x27wifi-scan\\x27,\\x27\\x27)\\">wifi-scan</button>"+',
+  '      "<button onclick=\\"sendCmd(\\x27"+id+"\\x27,\\x27reboot\\x27,\\x27\\x27)\\">reboot</button>"+',
+  '    "</div>"+',
+  '    "<div class=\\"serial-input-row\\"><input id=\\"cmd-"+id+"\\" placeholder=\\"Type command...\\"><button onclick=\\"sendCustomCmd(\\x27"+id+"\\x27)\\">Send</button></div>"+',
+  '    "<div class=\\"serial-console\\" id=\\"console-"+id+"\\" style=\\"margin-top:10px;\\">Loading console...</div>"',
+  '  );',
+  '}',
+  'function updatePingUI(d){',
+  '  const isOnline=d.last_seen&&(Date.now()-d.last_seen)<30000;const ping=Number(d.ping_ms)||0;',
+  '  const v=document.getElementById("ping-val-"+d.device_id);const st=document.getElementById("ping-st-"+d.device_id);',
+  '  if(!isOnline){if(v)v.textContent="— ms";if(st){st.textContent="OFFLINE";st.className="status bad";}}',
+  '  else{if(v)v.textContent=ping+" ms";if(st){if(ping<100){st.textContent="GOOD";st.className="status ok";}else if(ping<250){st.textContent="OK";st.className="status warn";}else{st.textContent="SLOW";st.className="status bad";}}}',
+  '  drawPingGauge("ping-"+d.device_id,ping,isOnline);',
+  '}',
+  'async function loadDevices(){',
+  '  const r=await api("/api/devices");if(!r.ok)return;',
+  '  const wrap=$("devicesCards");const ids=r.devices.map(d=>d.device_id).sort().join(",");',
+  '  const firstBuild=!devicesInited||devicesInited!==ids;',
+  '  if(firstBuild){',
+  '    wrap.innerHTML="";',
+  '    r.devices.forEach(d=>{const card=document.createElement("div");card.className="device-card";card.id="card-"+d.device_id;card.innerHTML=deviceCardHtml(d);wrap.appendChild(card);});',
+  '    devicesInited=ids;',
+  '    r.devices.forEach(d=>{',
+  '      if(d.lat&&d.lon){fetch("/api/reverse-geocode?lat="+d.lat+"&lon="+d.lon).then(x=>x.json()).then(g=>{if(g.ok){const parts=[g.city,g.state,g.country].filter(Boolean).join(", ");const el=document.getElementById("gps-"+d.device_id);if(el)el.textContent=d.lat.toFixed(4)+", "+d.lon.toFixed(4)+(parts?" · "+parts:"");}}).catch(()=>{});}',
+  '      loadConsole(d.device_id);',
+  '    });',
+  '  }',
+  '  r.devices.forEach(d=>{',
+  '    const prev=deviceState[d.device_id]||{};',
+  '    if(prev.role!==d.role||prev.parent_id!==d.parent_id||prev.wifi_ssid!==d.wifi_ssid||prev.public_ip!==d.public_ip||prev.ip_address!==d.ip_address){',
+  '      const kv=document.getElementById("kv-"+d.device_id);',
+  '      if(kv){',
+  '        const role=d.role||"parent";const parentInfo=role==="child"?(d.parent_id||"(unassigned)"):"—";',
+  '        kv.innerHTML="<span>Role</span><b>"+role+"</b><span>Parent</span><b>"+parentInfo+"</b><span>WiFi SSID</span><b>"+(d.wifi_ssid||"—")+"</b><span>Public IP</span><b>"+(d.public_ip||"—")+"</b><span>Internal IP</span><b>"+(d.ip_address||"—")+"</b><span>Last Online</span><b id=\\"seen-"+d.device_id+"\\">"+timeAgo(d.last_seen)+"</b><span>GPS</span><b id=\\"gps-"+d.device_id+"\\">"+(document.getElementById("gps-"+d.device_id)?.textContent||"—")+"</b>";',
+  '      }',
+  '    }else{const seenEl=document.getElementById("seen-"+d.device_id);if(seenEl)seenEl.textContent=timeAgo(d.last_seen);}',
+  '    updatePingUI(d);deviceState[d.device_id]=d;',
+  '  });',
+  '}',
+  'window.sendCmd=async function(deviceId,command,args){await api("/api/device/command",{method:"POST",body:JSON.stringify({device_id:deviceId,command,args:args||""})});loadConsole(deviceId);};',
+  'window.sendCustomCmd=async function(deviceId){const inp=document.getElementById("cmd-"+deviceId);const raw=inp.value.trim();if(!raw)return;let command=raw,args="";const sp=raw.indexOf(" ");if(sp>0){command=raw.substring(0,sp);args=raw.substring(sp+1);}inp.value="";await api("/api/device/command",{method:"POST",body:JSON.stringify({device_id:deviceId,command,args})});loadConsole(deviceId);};',
+  'async function loadConsole(deviceId){',
+  '  const el=document.getElementById("console-"+deviceId);if(!el)return;',
+  '  const [cmdsRes,logsRes]=await Promise.all([api("/api/device/command-history?device_id="+deviceId),api("/api/device/logs?device_id="+deviceId)]);',
+  '  let html="";',
+  '  if(logsRes.ok&&logsRes.logs&&logsRes.logs.length){html+="<div style=\\"color:#64748b;\\">--- device log ---</div>";logsRes.logs.forEach(l=>{html+="["+new Date(l.ts).toLocaleTimeString()+"] "+l.line+"\\n";});}',
+  '  if(cmdsRes.ok&&cmdsRes.history&&cmdsRes.history.length){html+="<div style=\\"color:#64748b;margin-top:6px;\\">--- commands ---</div>";cmdsRes.history.forEach(c=>{const st=c.status==="done"?"✔":c.status==="error"?"✘":"…";html+=st+" "+c.command+(c.args?" "+c.args:"")+" ["+c.status+"] "+(c.result||"")+"\\n";});}',
+  '  if(!html)html="No output yet.";',
+  '  if(lastConsoleHash[deviceId]!==html){lastConsoleHash[deviceId]=html;el.innerHTML=html;el.scrollTop=el.scrollHeight;}',
+  '}',
+  '(async()=>{await refreshMe();})();',
+  'setInterval(()=>{if(currentTab==="project"&&token&&currentProject)loadProject();},3000);',
+  'setInterval(()=>{if(currentTab==="devices"&&token)loadDevices();},3000);',
+  '</script>',
+  '</body>',
+  '</html>'
 ].join('\n');
