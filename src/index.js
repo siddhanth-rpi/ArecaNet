@@ -248,13 +248,22 @@ export default {
         if (ids.length === 0) return json({ ok: true, devices: [] });
         const out = [];
         for (const did of ids) {
+          // Get latest reading per sensor_type + label regardless of device_sensors config
           const { results } = await env.DB.prepare(
             `SELECT sr.sensor_type, sr.label, sr.value, sr.raw, sr.ts
              FROM sensor_readings sr WHERE sr.device_id = ?
              AND sr.id IN (SELECT MAX(id) FROM sensor_readings WHERE device_id = ? GROUP BY sensor_type, label)
              ORDER BY sr.label`
           ).bind(did, did).all();
-          out.push({ device_id: did, readings: results || [] });
+          // Also include configured sensors that haven't reported yet (null value)
+          const cfgRes = await env.DB.prepare(
+            `SELECT sensor_type, label FROM device_sensors WHERE device_id = ?`
+          ).bind(did).all();
+          const reported = new Set((results || []).map(r => r.sensor_type + "|" + r.label));
+          const pending = (cfgRes.results || []).filter(c => !reported.has(c.sensor_type + "|" + c.label)).map(c => ({
+            sensor_type: c.sensor_type, label: c.label, value: null, raw: "", ts: 0
+          }));
+          out.push({ device_id: did, readings: [...(results || []), ...pending] });
         }
         return json({ ok: true, devices: out });
       } catch (e) { return json({ ok: false, error: e.message }, 500); }
@@ -958,7 +967,7 @@ const DASHBOARD_HTML = [
   '      dev.readings.forEach(sr=>{',
   '        const cat=catalog.find(c=>c.type===sr.sensor_type);const unit=cat?cat.unit:"";',
   '        let dv=sr.value;let raw=null;try{raw=sr.raw?JSON.parse(sr.raw):null;}catch{}',
-  '        if(raw&&(sr.sensor_type==="dht11"||sr.sensor_type==="dht22")){dv=raw.temp!=null?raw.temp.toFixed(1)+"°C / "+(raw.hum||0).toFixed(0)+"%":sr.value;}',
+  '        if(sr.value==null){dv="—";}else if(raw&&(sr.sensor_type==="dht11"||sr.sensor_type==="dht22")){dv=raw.temp!=null?raw.temp.toFixed(1)+"°C / "+(raw.hum||0).toFixed(0)+"%":sr.value;}',
   '        else if(sr.sensor_type==="relay"||sr.sensor_type==="led_red"||sr.sensor_type==="led_green"||sr.sensor_type==="buzzer"){dv=sr.value?"ON":"OFF";}',
   '        else if(sr.sensor_type==="servo"){dv=sr.value+"°";}',
   '        else if(sr.sensor_type==="rain_digital"){dv=sr.value?"WET":"DRY";}',
